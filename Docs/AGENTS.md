@@ -76,6 +76,9 @@ See `ARCHITECTURE.md`, `REQUIREMENTS.md`, `API_CONTRACTS.md`, `SECURITY.md`, and
   ```
 - Backend run (dev): `make backend-run` (entry point is still a placeholder)
 - Background worker run/build (dev): `make worker-run` / `make worker-build` / `docker compose up -d worker`
+  (requires DB config `DATABASE_URL` or `DB_*`, Redis config `REDIS_URL` or
+  `REDIS_ADDR`/`REDIS_*`, `AFRICASTALKING_USERNAME`, `DARAJA_CONSUMER_KEY`,
+  `DARAJA_CONSUMER_SECRET`, and 32-byte base64 `DARAJA_PASSKEY_ENCRYPTION_KEY`)
 - Frontend run (dev): `make frontend-run`
 - Migrations: apply paired SQL files using a PostgreSQL migration runner in
   exact sequence **`000001` → `000003` → `000004` → `000005`**

@@ -2,9 +2,12 @@ package jobs
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -20,6 +23,7 @@ import (
 const (
 	TypeTransactionalSMS = "sms:transactional"
 	TypeSTKPoll          = "mpesa:stk_poll"
+	TypeSTKRecovery      = "mpesa:stk_recovery"
 	TypePurgeUnverified  = "onboarding:purge_unverified"
 
 	QueueCritical = "critical"
@@ -29,6 +33,8 @@ const (
 	DefaultSTKPollDelay         = 45 * time.Second
 	DefaultSTKPollRetryInterval = 30 * time.Second
 	DefaultSTKPollMaxAttempts   = 6
+	DefaultSTKPollMaxLifetime   = 15 * time.Minute
+	DefaultSTKRecoveryCron      = "*/2 * * * *" // Every 2 minutes (UTC)
 	DefaultOTPTTL               = 5 * time.Minute
 	DefaultSMSUniqueTTL         = 10 * time.Minute
 	DefaultPurgeRetentionDays   = 7
@@ -37,8 +43,9 @@ const (
 
 var (
 	// ErrMissingDependency indicates a misconfigured worker missing a required
-	// handler dependency. It is intentionally NOT wrapped with asynq.SkipRetry so
-	// configuration failures surface operationally rather than being silently dropped.
+	// handler dependency. It is intentionally NOT wrapped with asynq.SkipRetry or
+	// asynq.RevokeTask so configuration failures surface operationally rather than
+	// being silently dropped.
 	ErrMissingDependency = errors.New("jobs: required worker dependency is not configured")
 )
 
@@ -64,6 +71,7 @@ type SMSPayload struct {
 // SMSTaskOptions configures optional expiry and deduplication for SMS tasks.
 type SMSTaskOptions struct {
 	IdempotencyKey string
+	IdempotencyTTL time.Duration
 	ExpiresAt      *time.Time
 	Now            func() time.Time
 }
@@ -92,6 +100,33 @@ func isOTPPurpose(purpose notifications.SMSPurpose) bool {
 	}
 }
 
+// filterCallerSMSOptions strips security-critical Asynq options from caller-supplied
+// slices so callers cannot weaken retention, deadlines, task IDs, queue routing,
+// or uniqueness guarantees on transactional SMS tasks.
+func filterCallerSMSOptions(opts []asynq.Option, isOTP bool) []asynq.Option {
+	filtered := make([]asynq.Option, 0, len(opts))
+	for _, opt := range opts {
+		if opt == nil {
+			continue
+		}
+		switch opt.Type() {
+		case asynq.RetentionOpt, asynq.DeadlineOpt, asynq.TaskIDOpt, asynq.UniqueOpt, asynq.QueueOpt:
+			continue
+		case asynq.ProcessAtOpt, asynq.ProcessInOpt:
+			if isOTP {
+				continue
+			}
+		}
+		filtered = append(filtered, opt)
+	}
+	return filtered
+}
+
+func smsTaskIDForKey(normalizedKey string) string {
+	sum := sha256.Sum256([]byte(normalizedKey))
+	return "sms:" + hex.EncodeToString(sum[:16])
+}
+
 // NewTransactionalSMSTask creates an Asynq task for delivering transactional SMS.
 // OTP purposes automatically receive a 5-minute expiry deadline so stale login
 // codes are never dispatched after retries.
@@ -100,7 +135,9 @@ func NewTransactionalSMSTask(msg notifications.SMSMessage, opts ...asynq.Option)
 }
 
 // NewTransactionalSMSTaskWithOptions creates a transactional SMS task with
-// explicit idempotency key and expiry controls.
+// explicit idempotency key and expiry controls. Security-critical options
+// (Queue, Retention(0), OTP Deadline, TaskID) are applied last and cannot be
+// overridden by caller-supplied asynq.Options.
 func NewTransactionalSMSTaskWithOptions(msg notifications.SMSMessage, cfg SMSTaskOptions, opts ...asynq.Option) (*asynq.Task, error) {
 	norm, err := notifications.NormalizePhone(msg.To)
 	if err != nil {
@@ -120,14 +157,33 @@ func NewTransactionalSMSTaskWithOptions(msg notifications.SMSMessage, cfg SMSTas
 		nowFn = time.Now
 	}
 	now := nowFn().UTC()
+	otpTask := isOTPPurpose(msg.Purpose)
 
-	expiresAt := cfg.ExpiresAt
-	if expiresAt == nil && isOTPPurpose(msg.Purpose) {
+	var expiresAt *time.Time
+	if cfg.ExpiresAt != nil {
+		if cfg.ExpiresAt.IsZero() {
+			return nil, fmt.Errorf("%w: invalid zero expiry timestamp", notifications.ErrInvalidSMS)
+		}
+		exp := cfg.ExpiresAt.UTC()
+		if otpTask && exp.After(now.Add(DefaultOTPTTL)) {
+			capped := now.Add(DefaultOTPTTL)
+			exp = capped
+		}
+		expiresAt = &exp
+	} else if otpTask {
 		exp := now.Add(DefaultOTPTTL)
 		expiresAt = &exp
 	}
 
-	idempotencyKey := strings.TrimSpace(cfg.IdempotencyKey)
+	var idempotencyKey string
+	if strings.TrimSpace(cfg.IdempotencyKey) != "" {
+		normalized, err := NormalizeIdempotencyKey(cfg.IdempotencyKey)
+		if err != nil {
+			return nil, err
+		}
+		idempotencyKey = normalized
+	}
+
 	payload, err := json.Marshal(SMSPayload{
 		To:             norm,
 		Body:           msg.Body,
@@ -140,29 +196,35 @@ func NewTransactionalSMSTaskWithOptions(msg notifications.SMSMessage, cfg SMSTas
 		return nil, fmt.Errorf("marshal sms payload: %w", err)
 	}
 
-	defaultOpts := []asynq.Option{
-		asynq.Queue(QueueCritical),
+	// Build options in strict precedence order:
+	// 1. Safe defaults that callers may tune (MaxRetry, Timeout).
+	// 2. Filtered caller options (security-critical types stripped).
+	// 3. Non-overridable security options applied LAST.
+	allOpts := []asynq.Option{
 		asynq.MaxRetry(3),
 		asynq.Timeout(20 * time.Second),
-		// Do not retain completed sensitive SMS payloads in Redis.
-		asynq.Retention(0),
 	}
+	allOpts = append(allOpts, filterCallerSMSOptions(opts, otpTask)...)
+	allOpts = append(allOpts,
+		asynq.Queue(QueueCritical),
+		// Never retain completed sensitive SMS payloads in Redis.
+		asynq.Retention(0),
+	)
 	if expiresAt != nil {
-		defaultOpts = append(defaultOpts, asynq.Deadline(*expiresAt))
+		allOpts = append(allOpts, asynq.Deadline(*expiresAt))
 	}
 	if idempotencyKey != "" {
-		defaultOpts = append(defaultOpts, asynq.TaskID("sms:"+idempotencyKey), asynq.Unique(DefaultSMSUniqueTTL))
+		allOpts = append(allOpts, asynq.TaskID(smsTaskIDForKey(idempotencyKey)))
 	}
-	allOpts := append(defaultOpts, opts...)
 	return asynq.NewTask(TypeTransactionalSMS, payload, allOpts...), nil
 }
 
 // NewSTKPollTask creates an Asynq task to poll Daraja for a pending STK push request.
 func NewSTKPollTask(schoolID, stkRequestID, checkoutRequestID string, opts ...asynq.Option) (*asynq.Task, error) {
-	return newSTKPollTaskAttempt(schoolID, stkRequestID, checkoutRequestID, 1, DefaultSTKPollMaxAttempts, opts...)
+	return newSTKPollTaskAttempt(schoolID, stkRequestID, checkoutRequestID, 1, DefaultSTKPollMaxAttempts, time.Now().UTC(), opts...)
 }
 
-func newSTKPollTaskAttempt(schoolID, stkRequestID, checkoutRequestID string, attempt, maxAttempts int, opts ...asynq.Option) (*asynq.Task, error) {
+func newSTKPollTaskAttempt(schoolID, stkRequestID, checkoutRequestID string, attempt, maxAttempts int, enqueuedAt time.Time, opts ...asynq.Option) (*asynq.Task, error) {
 	if !contracts.ValidID(schoolID) || !contracts.ValidID(stkRequestID) {
 		return nil, contracts.Fail(http.StatusBadRequest, "INVALID_STK_TASK", "Valid school_id and stk_request_id are required.")
 	}
@@ -172,6 +234,9 @@ func newSTKPollTaskAttempt(schoolID, stkRequestID, checkoutRequestID string, att
 	if maxAttempts <= 0 {
 		maxAttempts = DefaultSTKPollMaxAttempts
 	}
+	if enqueuedAt.IsZero() {
+		enqueuedAt = time.Now().UTC()
+	}
 
 	payload, err := json.Marshal(STKPollPayload{
 		SchoolID:          schoolID,
@@ -179,7 +244,7 @@ func newSTKPollTaskAttempt(schoolID, stkRequestID, checkoutRequestID string, att
 		CheckoutRequestID: checkoutRequestID,
 		Attempt:           attempt,
 		MaxAttempts:       maxAttempts,
-		EnqueuedAt:        time.Now().UTC(),
+		EnqueuedAt:        enqueuedAt.UTC(),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("marshal stk poll payload: %w", err)
@@ -193,6 +258,19 @@ func newSTKPollTaskAttempt(schoolID, stkRequestID, checkoutRequestID string, att
 	}
 	allOpts := append(defaultOpts, opts...)
 	return asynq.NewTask(TypeSTKPoll, payload, allOpts...), nil
+}
+
+// NewSTKRecoveryTask creates a periodic task that discovers and re-enqueues
+// stranded STK requests with poll_scheduled = FALSE across all schools.
+func NewSTKRecoveryTask(opts ...asynq.Option) (*asynq.Task, error) {
+	defaultOpts := []asynq.Option{
+		asynq.Queue(QueueDefault),
+		asynq.MaxRetry(3),
+		asynq.Timeout(2 * time.Minute),
+		asynq.Unique(1 * time.Minute),
+	}
+	allOpts := append(defaultOpts, opts...)
+	return asynq.NewTask(TypeSTKRecovery, nil, allOpts...), nil
 }
 
 // STKPollBackoff returns the delay before scheduling the next STK status poll.
@@ -233,14 +311,47 @@ type STKPollRescheduler interface {
 	EnqueueSTKPollAttempt(ctx context.Context, schoolID, stkRequestID, checkoutRequestID string, attempt, maxAttempts int, delay time.Duration) error
 }
 
-// Client wraps an *asynq.Client and implements billing.STKPollQueue and STKPollRescheduler.
+// Client wraps an *asynq.Client plus a Redis-backed SMSIdempotencyStore and
+// implements billing.STKPollQueue and STKPollRescheduler.
 type Client struct {
-	client *asynq.Client
+	client       *asynq.Client
+	idempStore   SMSIdempotencyStore
+	idempCloser  io.Closer
+	idempDefault time.Duration
+	ownsClient   bool
 }
 
-// NewClient constructs an Asynq queue producer client.
+// NewClient constructs an Asynq queue producer client without a Redis idempotency store.
+// Callers that enqueue transactional SMS with IdempotencyKey should prefer
+// NewClientWithRedis or NewClientWithIdempotency.
 func NewClient(client *asynq.Client) *Client {
-	return &Client{client: client}
+	return &Client{client: client, idempDefault: DefaultSMSIdempotencyTTL}
+}
+
+// NewClientWithIdempotency constructs a queue producer client with an explicit
+// SMSIdempotencyStore for atomic enqueue deduplication.
+func NewClientWithIdempotency(client *asynq.Client, store SMSIdempotencyStore) *Client {
+	return &Client{
+		client:       client,
+		idempStore:   store,
+		idempDefault: DefaultSMSIdempotencyTTL,
+	}
+}
+
+// NewClientWithRedis constructs a queue producer client backed by Redis for
+// both Asynq task enqueueing and atomic SMS idempotency markers.
+func NewClientWithRedis(opt asynq.RedisConnOpt) (*Client, error) {
+	store, err := NewRedisSMSIdempotencyStoreFromOpt(opt)
+	if err != nil {
+		return nil, err
+	}
+	return &Client{
+		client:       asynq.NewClient(opt),
+		idempStore:   store,
+		idempCloser:  store,
+		idempDefault: DefaultSMSIdempotencyTTL,
+		ownsClient:   true,
+	}, nil
 }
 
 // EnqueueSTKPoll satisfies billing.STKPollQueue. If delay <= 0, DefaultSTKPollDelay (45s) is used.
@@ -248,11 +359,19 @@ func (c *Client) EnqueueSTKPoll(ctx context.Context, task billing.STKPollTask, d
 	if delay <= 0 {
 		delay = DefaultSTKPollDelay
 	}
-	return c.EnqueueSTKPollAttempt(ctx, task.SchoolID, task.STKRequestID, task.CheckoutRequestID, 1, DefaultSTKPollMaxAttempts, delay)
+	enqueuedAt := task.EnqueuedAt
+	if enqueuedAt.IsZero() {
+		enqueuedAt = time.Now().UTC()
+	}
+	return c.enqueueSTKPollAttemptWithOrigin(ctx, task.SchoolID, task.STKRequestID, task.CheckoutRequestID, 1, DefaultSTKPollMaxAttempts, enqueuedAt, delay)
 }
 
 // EnqueueSTKPollAttempt enqueues a specific STK poll attempt, ignoring duplicate task IDs.
 func (c *Client) EnqueueSTKPollAttempt(ctx context.Context, schoolID, stkRequestID, checkoutRequestID string, attempt, maxAttempts int, delay time.Duration) error {
+	return c.enqueueSTKPollAttemptWithOrigin(ctx, schoolID, stkRequestID, checkoutRequestID, attempt, maxAttempts, time.Now().UTC(), delay)
+}
+
+func (c *Client) enqueueSTKPollAttemptWithOrigin(ctx context.Context, schoolID, stkRequestID, checkoutRequestID string, attempt, maxAttempts int, enqueuedAt time.Time, delay time.Duration) error {
 	if c == nil || c.client == nil {
 		return errors.New("asynq client is nil")
 	}
@@ -260,7 +379,7 @@ func (c *Client) EnqueueSTKPollAttempt(ctx context.Context, schoolID, stkRequest
 		delay = DefaultSTKPollDelay
 	}
 
-	asynqTask, err := newSTKPollTaskAttempt(schoolID, stkRequestID, checkoutRequestID, attempt, maxAttempts, asynq.ProcessIn(delay))
+	asynqTask, err := newSTKPollTaskAttempt(schoolID, stkRequestID, checkoutRequestID, attempt, maxAttempts, enqueuedAt, asynq.ProcessIn(delay))
 	if err != nil {
 		return err
 	}
@@ -278,7 +397,20 @@ func (c *Client) EnqueueTransactionalSMS(ctx context.Context, msg notifications.
 }
 
 // EnqueueTransactionalSMSWithOptions enqueues a transactional SMS with explicit
-// expiry and idempotency key controls.
+// expiry and Redis-backed atomic idempotency controls.
+//
+// Lifecycle when IdempotencyKey is set:
+//  1. Validate SMS payload and build task (invalid inputs never claim a marker).
+//  2. Atomically claim a dedicated Redis marker via SET key token NX EX ttl.
+//  3. Enqueue the task into Asynq. If Asynq rejects with a temporary transport
+//     error before accepting the task, atomically release the marker (comparing
+//     our claim token) so the caller may retry.
+//  4. Once Asynq accepts the task, the marker is preserved through completion,
+//     permanent provider rejection, and worker crashes until TTL expiry.
+//
+// Note: This guarantees idempotent enqueue / best-effort duplicate suppression
+// within the application's enqueue lifecycle; true external exactly-once SMS
+// delivery requires provider-side idempotency.
 func (c *Client) EnqueueTransactionalSMSWithOptions(ctx context.Context, msg notifications.SMSMessage, cfg SMSTaskOptions, opts ...asynq.Option) (*asynq.TaskInfo, error) {
 	if c == nil || c.client == nil {
 		return nil, errors.New("asynq client is nil")
@@ -287,7 +419,47 @@ func (c *Client) EnqueueTransactionalSMSWithOptions(ctx context.Context, msg not
 	if err != nil {
 		return nil, err
 	}
-	return c.client.EnqueueContext(ctx, task)
+
+	var claimKey, claimToken string
+	if strings.TrimSpace(cfg.IdempotencyKey) != "" {
+		if c.idempStore == nil {
+			return nil, ErrIdempotencyStoreRequired
+		}
+		normKey, err := NormalizeIdempotencyKey(cfg.IdempotencyKey)
+		if err != nil {
+			return nil, err
+		}
+		ttl := cfg.IdempotencyTTL
+		if ttl <= 0 {
+			ttl = c.idempDefault
+		}
+		if ttl <= 0 {
+			ttl = DefaultSMSIdempotencyTTL
+		}
+		token, acquired, err := c.idempStore.Claim(ctx, normKey, ttl)
+		if err != nil {
+			return nil, fmt.Errorf("claim sms idempotency marker: %w", err)
+		}
+		if !acquired {
+			return nil, ErrDuplicateSMS
+		}
+		claimKey = normKey
+		claimToken = token
+	}
+
+	info, err := c.client.EnqueueContext(ctx, task)
+	if err != nil {
+		if errors.Is(err, asynq.ErrDuplicateTask) || errors.Is(err, asynq.ErrTaskIDConflict) {
+			return nil, ErrDuplicateSMS
+		}
+		if claimKey != "" {
+			// Task was never accepted by Asynq; release only our own claim token so
+			// a transient enqueue failure can be retried safely.
+			_ = c.idempStore.Release(context.Background(), claimKey, claimToken)
+		}
+		return nil, err
+	}
+	return info, nil
 }
 
 // EnqueuePurgeUnverified enqueues an unverified submission purge job.
@@ -302,17 +474,45 @@ func (c *Client) EnqueuePurgeUnverified(ctx context.Context, retentionDays int, 
 	return c.client.EnqueueContext(ctx, task)
 }
 
-// Close closes the underlying Asynq client.
+// Close closes the underlying Asynq client and any owned Redis idempotency store.
 func (c *Client) Close() error {
-	if c == nil || c.client == nil {
+	if c == nil {
 		return nil
 	}
-	return c.client.Close()
+	var errs []error
+	if c.idempCloser != nil {
+		if err := c.idempCloser.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if c.client != nil {
+		if err := c.client.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // STKPoller defines the billing service interface required by HandleSTKPoll.
 type STKPoller interface {
 	PollSTKRequest(ctx context.Context, schoolID, stkRequestID string) error
+}
+
+// STKRecoveryRunner defines the billing recovery interface for stranded STK polls.
+type STKRecoveryRunner interface {
+	RetryUnscheduledSTKPolls(ctx context.Context, schoolID string) (int, error)
+}
+
+// SchoolLister enumerates school IDs for scheduled per-school maintenance tasks.
+type SchoolLister interface {
+	ListSchoolIDs(ctx context.Context) ([]string, error)
+}
+
+// SchoolListerFunc adapts a function to SchoolLister.
+type SchoolListerFunc func(ctx context.Context) ([]string, error)
+
+func (f SchoolListerFunc) ListSchoolIDs(ctx context.Context) ([]string, error) {
+	return f(ctx)
 }
 
 // STKStatusLookup inspects the current persisted status of an STK request so the
@@ -344,6 +544,8 @@ func (f UnverifiedPurgerFunc) PurgeExpiredUnverifiedSubmissions(ctx context.Cont
 type WorkerDeps struct {
 	SMSDispatcher   notifications.SMSDispatcher
 	STKPoller       STKPoller
+	STKRecovery     STKRecoveryRunner
+	SchoolLister    SchoolLister
 	STKStatusLookup STKStatusLookup
 	STKRescheduler  STKPollRescheduler
 	TenantDB        *TenantDBAdapter
@@ -364,6 +566,16 @@ func (d WorkerDeps) now() time.Time {
 		return d.Now().UTC()
 	}
 	return time.Now().UTC()
+}
+
+func (d WorkerDeps) schoolLister() SchoolLister {
+	if d.SchoolLister != nil {
+		return d.SchoolLister
+	}
+	if d.TenantDB != nil {
+		return d.TenantDB
+	}
+	return nil
 }
 
 func (d WorkerDeps) lookupSTKStatus(ctx context.Context, schoolID, stkRequestID string) (string, error) {
@@ -388,21 +600,38 @@ func (d WorkerDeps) lookupSTKStatus(ctx context.Context, schoolID, stkRequestID 
 	return status, err
 }
 
-// HandleTransactionalSMS unmarshals and dispatches an SMS, enforcing OTP expiry
-// and classifying permanent vs retryable provider failures.
+func isFinalRetryAttempt(ctx context.Context) bool {
+	retried, okRetried := asynq.GetRetryCount(ctx)
+	maxRetry, okMax := asynq.GetMaxRetry(ctx)
+	return okRetried && okMax && retried >= maxRetry
+}
+
+// HandleTransactionalSMS unmarshals and dispatches an SMS, enforcing OTP expiry,
+// classifying permanent vs retryable provider failures, and ensuring sensitive
+// SMS/OTP payloads are revoked (purged via Retention(0)) rather than archived in Redis.
 func HandleTransactionalSMS(deps WorkerDeps) asynq.HandlerFunc {
 	return func(ctx context.Context, t *asynq.Task) error {
 		var payload SMSPayload
 		if err := json.Unmarshal(t.Payload(), &payload); err != nil {
-			return fmt.Errorf("%w: malformed sms payload: %v", asynq.SkipRetry, err)
+			// RevokeTask marks the task done without retrying or archiving so
+			// potentially sensitive malformed payloads are never kept in Redis.
+			deps.logger().WarnContext(ctx, "dropping malformed transactional SMS payload",
+				slog.Int("payload_bytes", len(t.Payload())))
+			return fmt.Errorf("%w: malformed sms payload", asynq.RevokeTask)
 		}
 		if deps.SMSDispatcher == nil {
 			return fmt.Errorf("%w: sms dispatcher is nil", ErrMissingDependency)
 		}
-		if payload.ExpiresAt != nil && deps.now().After(*payload.ExpiresAt) {
+		otpTask := isOTPPurpose(payload.Purpose)
+		if otpTask && (payload.ExpiresAt == nil || payload.ExpiresAt.IsZero()) {
+			deps.logger().WarnContext(ctx, "dropping OTP SMS task with missing expiry",
+				slog.String("purpose", string(payload.Purpose)))
+			return fmt.Errorf("%w: otp sms task missing expiry", asynq.RevokeTask)
+		}
+		if payload.ExpiresAt != nil && !deps.now().Before(*payload.ExpiresAt) {
 			deps.logger().WarnContext(ctx, "dropping expired transactional SMS task",
 				slog.String("purpose", string(payload.Purpose)))
-			return fmt.Errorf("%w: sms task expired before dispatch", asynq.SkipRetry)
+			return fmt.Errorf("%w: sms task expired before dispatch", asynq.RevokeTask)
 		}
 
 		msg := notifications.SMSMessage{
@@ -413,14 +642,30 @@ func HandleTransactionalSMS(deps WorkerDeps) asynq.HandlerFunc {
 
 		if err := deps.SMSDispatcher.DispatchSMS(ctx, msg); err != nil {
 			if errors.Is(err, notifications.ErrInvalidPhone) || errors.Is(err, notifications.ErrInvalidSMS) {
-				return fmt.Errorf("%w: permanent sms validation error: %v", asynq.SkipRetry, err)
+				deps.logger().ErrorContext(ctx, "revoking transactional SMS with permanent validation error",
+					slog.String("purpose", string(payload.Purpose)))
+				return fmt.Errorf("%w: permanent sms validation error", asynq.RevokeTask)
 			}
 			var deliveryErr *notifications.SMSDeliveryError
 			if errors.As(err, &deliveryErr) {
 				if !deliveryErr.Retryable {
-					return fmt.Errorf("%w: non-retryable sms delivery error (%s)", asynq.SkipRetry, deliveryErr.Code)
+					deps.logger().ErrorContext(ctx, "revoking transactional SMS after non-retryable provider rejection",
+						slog.String("purpose", string(payload.Purpose)),
+						slog.String("code", deliveryErr.Code))
+					return fmt.Errorf("%w: non-retryable sms delivery error (%s)", asynq.RevokeTask, deliveryErr.Code)
+				}
+				if otpTask && isFinalRetryAttempt(ctx) {
+					deps.logger().ErrorContext(ctx, "revoking OTP SMS after exhausting retries",
+						slog.String("purpose", string(payload.Purpose)),
+						slog.String("code", deliveryErr.Code))
+					return fmt.Errorf("%w: otp sms retries exhausted (%s)", asynq.RevokeTask, deliveryErr.Code)
 				}
 				return fmt.Errorf("retryable sms delivery error (%s): %w", deliveryErr.Code, err)
+			}
+			if otpTask && isFinalRetryAttempt(ctx) {
+				deps.logger().ErrorContext(ctx, "revoking OTP SMS after exhausting transient retries",
+					slog.String("purpose", string(payload.Purpose)))
+				return fmt.Errorf("%w: otp sms transient retries exhausted", asynq.RevokeTask)
 			}
 			return fmt.Errorf("dispatch sms: %w", err)
 		}
@@ -429,7 +674,8 @@ func HandleTransactionalSMS(deps WorkerDeps) asynq.HandlerFunc {
 }
 
 // HandleSTKPoll executes a Daraja STK query check and reschedules another poll
-// when the transaction remains non-terminal within the configured attempt budget.
+// when the transaction remains non-terminal within the configured attempt and
+// lifetime budgets.
 func HandleSTKPoll(deps WorkerDeps) asynq.HandlerFunc {
 	return func(ctx context.Context, t *asynq.Task) error {
 		var payload STKPollPayload
@@ -445,8 +691,10 @@ func HandleSTKPoll(deps WorkerDeps) asynq.HandlerFunc {
 
 		if err := deps.STKPoller.PollSTKRequest(ctx, payload.SchoolID, payload.STKRequestID); err != nil {
 			var apiErr *contracts.APIError
-			if errors.As(err, &apiErr) && apiErr.Status >= 400 && apiErr.Status < 500 {
-				return fmt.Errorf("%w: permanent client error on stk poll: %v", asynq.SkipRetry, err)
+			if errors.As(err, &apiErr) {
+				if (apiErr.Status >= 400 && apiErr.Status < 500) || apiErr.Code == "MPESA_NOT_CONFIGURED" {
+					return fmt.Errorf("%w: non-retryable stk poll error (%s): %v", asynq.SkipRetry, apiErr.Code, err)
+				}
 			}
 			return fmt.Errorf("poll stk request: %w", err)
 		}
@@ -475,12 +723,39 @@ func HandleSTKPoll(deps WorkerDeps) asynq.HandlerFunc {
 				slog.Int("attempts", attempt))
 			return nil
 		}
+		if !payload.EnqueuedAt.IsZero() && deps.now().Sub(payload.EnqueuedAt) >= DefaultSTKPollMaxLifetime {
+			deps.logger().WarnContext(ctx, "stk poll reached maximum lifetime while still non-terminal",
+				slog.String("school_id", payload.SchoolID),
+				slog.String("stk_request_id", payload.STKRequestID),
+				slog.String("status", status),
+				slog.Int("attempts", attempt))
+			return nil
+		}
 		if deps.STKRescheduler == nil {
 			return fmt.Errorf("%w: stk rescheduler is nil while request remains %s", ErrMissingDependency, status)
 		}
 
 		nextAttempt := attempt + 1
 		delay := STKPollBackoff(attempt)
+		if client, ok := deps.STKRescheduler.(*Client); ok {
+			origin := payload.EnqueuedAt
+			if origin.IsZero() {
+				origin = deps.now()
+			}
+			if err := client.enqueueSTKPollAttemptWithOrigin(
+				ctx,
+				payload.SchoolID,
+				payload.STKRequestID,
+				payload.CheckoutRequestID,
+				nextAttempt,
+				maxAttempts,
+				origin,
+				delay,
+			); err != nil {
+				return fmt.Errorf("reschedule stk poll attempt %d: %w", nextAttempt, err)
+			}
+			return nil
+		}
 		if err := deps.STKRescheduler.EnqueueSTKPollAttempt(
 			ctx,
 			payload.SchoolID,
@@ -491,6 +766,55 @@ func HandleSTKPoll(deps WorkerDeps) asynq.HandlerFunc {
 			delay,
 		); err != nil {
 			return fmt.Errorf("reschedule stk poll attempt %d: %w", nextAttempt, err)
+		}
+		return nil
+	}
+}
+
+// HandleSTKRecovery discovers pending STK requests with poll_scheduled = FALSE
+// for each school (strictly within per-school RLS transactions via
+// RetryUnscheduledSTKPolls) and re-enqueues them. Partial school failures are
+// returned so failed recovery runs are never silently discarded.
+func HandleSTKRecovery(deps WorkerDeps) asynq.HandlerFunc {
+	return func(ctx context.Context, _ *asynq.Task) error {
+		if deps.STKRecovery == nil {
+			return fmt.Errorf("%w: stk recovery runner dependency is nil", ErrMissingDependency)
+		}
+		lister := deps.schoolLister()
+		if lister == nil {
+			return fmt.Errorf("%w: school lister dependency is nil", ErrMissingDependency)
+		}
+
+		schoolIDs, err := lister.ListSchoolIDs(ctx)
+		if err != nil {
+			return fmt.Errorf("list schools for stk recovery: %w", err)
+		}
+
+		var totalRecovered int
+		var failedSchools int
+		var errs []error
+		for _, schoolID := range schoolIDs {
+			if !contracts.ValidID(schoolID) {
+				continue
+			}
+			n, err := deps.STKRecovery.RetryUnscheduledSTKPolls(ctx, schoolID)
+			totalRecovered += n
+			if err != nil {
+				failedSchools++
+				deps.logger().ErrorContext(ctx, "failed to recover unscheduled stk polls for school",
+					slog.String("school_id", schoolID),
+					slog.String("err", err.Error()))
+				errs = append(errs, fmt.Errorf("school %s: %w", schoolID, err))
+			}
+		}
+
+		deps.logger().InfoContext(ctx, "completed unscheduled stk poll recovery sweep",
+			slog.Int("schools_checked", len(schoolIDs)),
+			slog.Int("recovered_polls", totalRecovered),
+			slog.Int("failed_schools", failedSchools))
+
+		if len(errs) > 0 {
+			return errors.Join(errs...)
 		}
 		return nil
 	}
@@ -526,10 +850,11 @@ func HandlePurgeUnverified(deps WorkerDeps) asynq.HandlerFunc {
 	}
 }
 
-// RegisterHandlers registers task handlers for all three background job types.
+// RegisterHandlers registers task handlers for all background job types.
 func RegisterHandlers(mux *asynq.ServeMux, deps WorkerDeps) {
 	mux.HandleFunc(TypeTransactionalSMS, HandleTransactionalSMS(deps))
 	mux.HandleFunc(TypeSTKPoll, HandleSTKPoll(deps))
+	mux.HandleFunc(TypeSTKRecovery, HandleSTKRecovery(deps))
 	mux.HandleFunc(TypePurgeUnverified, HandlePurgeUnverified(deps))
 }
 
@@ -576,12 +901,27 @@ func NewScheduler(opt asynq.RedisConnOpt, loc *time.Location) *asynq.Scheduler {
 	return asynq.NewScheduler(opt, &asynq.SchedulerOpts{Location: loc})
 }
 
+// RegisterSTKRecoveryTask registers the recurring stranded-STK recovery job on scheduler.
+func RegisterSTKRecoveryTask(scheduler *asynq.Scheduler, cronExpr string) (string, error) {
+	if scheduler == nil {
+		return "", errors.New("scheduler is nil")
+	}
+	if strings.TrimSpace(cronExpr) == "" {
+		cronExpr = DefaultSTKRecoveryCron
+	}
+	task, err := NewSTKRecoveryTask()
+	if err != nil {
+		return "", err
+	}
+	return scheduler.Register(cronExpr, task)
+}
+
 // RegisterSchedulerTasks registers periodic cron jobs (daily purge of unverified submissions).
 func RegisterSchedulerTasks(scheduler *asynq.Scheduler, retentionDays int, cronExpr string) (string, error) {
 	if scheduler == nil {
 		return "", errors.New("scheduler is nil")
 	}
-	if cronExpr == "" {
+	if strings.TrimSpace(cronExpr) == "" {
 		cronExpr = DefaultPurgeCronExpression
 	}
 	task, err := NewPurgeUnverifiedTask(retentionDays)

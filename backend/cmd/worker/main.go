@@ -23,28 +23,167 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+var allowedWorkerEnvs = map[string]bool{
+	"development": true,
+	"test":        true,
+	"staging":     true,
+	"production":  true,
+}
+
+var allowedDarajaEnvs = map[string]bool{
+	"sandbox":    true,
+	"production": true,
+}
+
+var allowedDBSSLModes = map[string]bool{
+	"disable":     true,
+	"allow":       true,
+	"prefer":      true,
+	"require":     true,
+	"verify-ca":   true,
+	"verify-full": true,
+}
+
 // WorkerConfig holds validated runtime settings for the background worker process.
 type WorkerConfig struct {
-	DatabaseURL          string
-	RedisURL             string
-	RedisAddr            string
-	RedisPassword        string
-	SMSConfig            notifications.SMSConfig
-	DarajaBaseURL        string
-	DarajaConsumerKey    string
-	DarajaConsumerSecret string
-	DarajaCallbackURL    string
-	Concurrency          int
-	ShutdownTimeout      time.Duration
-	PurgeRetentionDays   int
-	PurgeCron            string
-	EnablePurgeScheduler bool
+	Environment                string
+	DatabaseURL                string
+	RedisURL                   string
+	RedisAddr                  string
+	RedisPassword              string
+	SMSConfig                  notifications.SMSConfig
+	DarajaEnvironment          string
+	DarajaBaseURL              string
+	DarajaConsumerKey          string
+	DarajaConsumerSecret       string
+	DarajaCallbackURL          string
+	DarajaPasskeyEncryptionKey string
+	Concurrency                int
+	ShutdownTimeout            time.Duration
+	STKRecoveryCron            string
+	PurgeRetentionDays         int
+	PurgeCron                  string
+	EnablePurgeScheduler       bool
+}
+
+func validateHTTPURL(envName, raw string, requireHTTPS bool) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return fmt.Errorf("worker config: %s must be a valid http(s) URL", envName)
+	}
+	if requireHTTPS && u.Scheme != "https" {
+		return fmt.Errorf("worker config: %s must use https in production/staging", envName)
+	}
+	return nil
+}
+
+func validateDatabaseURL(raw, environment string) error {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") || u.Host == "" || strings.Trim(u.Path, "/") == "" {
+		return errors.New("worker config: invalid DATABASE_URL")
+	}
+	requireTLS := environment == "production" || environment == "staging"
+	if requireTLS {
+		sslMode := strings.ToLower(strings.TrimSpace(u.Query().Get("sslmode")))
+		if sslMode != "require" && sslMode != "verify-ca" && sslMode != "verify-full" {
+			return fmt.Errorf("worker config: DATABASE_URL must require TLS sslmode in %s", environment)
+		}
+	}
+	return nil
+}
+
+// Validate checks all required runtime dependencies and configuration invariants
+// before the worker connects to external services or starts processing tasks.
+func (cfg WorkerConfig) Validate() error {
+	env := strings.ToLower(strings.TrimSpace(cfg.Environment))
+	if env == "" {
+		env = "development"
+	}
+	if !allowedWorkerEnvs[env] {
+		return fmt.Errorf("worker config: ENVIRONMENT must be one of development, test, staging or production, got %q", cfg.Environment)
+	}
+
+	if strings.TrimSpace(cfg.DatabaseURL) == "" {
+		return errors.New("worker config: DATABASE_URL (or DB_HOST/DB_USER/DB_NAME) is required")
+	}
+	if err := validateDatabaseURL(cfg.DatabaseURL, env); err != nil {
+		return err
+	}
+
+	if strings.TrimSpace(cfg.RedisURL) == "" && strings.TrimSpace(cfg.RedisAddr) == "" {
+		return errors.New("worker config: REDIS_URL (or REDIS_ADDR / REDIS_HOST) is required")
+	}
+	if _, err := parseRedisConnOpt(cfg.RedisURL, cfg.RedisAddr, cfg.RedisPassword); err != nil {
+		return err
+	}
+
+	smsUser := strings.TrimSpace(cfg.SMSConfig.Username)
+	if smsUser == "" {
+		return errors.New("worker config: AFRICASTALKING_USERNAME is required (set to 'sandbox' for local development)")
+	}
+	if smsUser == "sandbox" && env == "production" {
+		return errors.New("worker config: AFRICASTALKING_USERNAME cannot be 'sandbox' in production")
+	}
+	if smsUser != "sandbox" && strings.TrimSpace(cfg.SMSConfig.APIKey) == "" {
+		return errors.New("worker config: AFRICASTALKING_API_KEY is required when AFRICASTALKING_USERNAME is not 'sandbox'")
+	}
+
+	darajaEnv := strings.ToLower(strings.TrimSpace(cfg.DarajaEnvironment))
+	if darajaEnv == "" {
+		darajaEnv = "sandbox"
+	}
+	if !allowedDarajaEnvs[darajaEnv] {
+		return fmt.Errorf("worker config: DARAJA_ENVIRONMENT must be 'sandbox' or 'production', got %q", cfg.DarajaEnvironment)
+	}
+	if env == "production" && darajaEnv != "production" {
+		return errors.New("worker config: DARAJA_ENVIRONMENT must be 'production' when ENVIRONMENT=production")
+	}
+	if strings.TrimSpace(cfg.DarajaConsumerKey) == "" {
+		return errors.New("worker config: DARAJA_CONSUMER_KEY is required")
+	}
+	if strings.TrimSpace(cfg.DarajaConsumerSecret) == "" {
+		return errors.New("worker config: DARAJA_CONSUMER_SECRET is required")
+	}
+	if _, err := billing.NewPasskeyCipher(cfg.DarajaPasskeyEncryptionKey); err != nil {
+		return errors.New("worker config: DARAJA_PASSKEY_ENCRYPTION_KEY must be a valid base64-encoded 32-byte AES-256-GCM key")
+	}
+
+	requireHTTPS := env == "production" || env == "staging"
+	if strings.TrimSpace(cfg.DarajaBaseURL) != "" {
+		if err := validateHTTPURL("DARAJA_BASE_URL", cfg.DarajaBaseURL, requireHTTPS); err != nil {
+			return err
+		}
+	}
+	if strings.TrimSpace(cfg.DarajaCallbackURL) != "" {
+		if err := validateHTTPURL("DARAJA_CALLBACK_URL", cfg.DarajaCallbackURL, requireHTTPS); err != nil {
+			return err
+		}
+	}
+
+	if cfg.Concurrency <= 0 {
+		return errors.New("worker config: WORKER_CONCURRENCY must be a positive integer")
+	}
+	if cfg.ShutdownTimeout <= 0 {
+		return errors.New("worker config: WORKER_SHUTDOWN_TIMEOUT must be a positive duration")
+	}
+	if cfg.PurgeRetentionDays <= 0 {
+		return errors.New("worker config: PURGE_RETENTION_DAYS must be a positive integer")
+	}
+	return nil
 }
 
 // LoadWorkerConfig reads and strictly validates worker configuration from env.
 func LoadWorkerConfig(getenv func(string) string) (WorkerConfig, error) {
 	if getenv == nil {
 		getenv = os.Getenv
+	}
+
+	environment := strings.ToLower(strings.TrimSpace(getenv("ENVIRONMENT")))
+	if environment == "" {
+		environment = "development"
+	}
+	if !allowedWorkerEnvs[environment] {
+		return WorkerConfig{}, fmt.Errorf("worker config: ENVIRONMENT must be one of development, test, staging or production, got %q", environment)
 	}
 
 	dbURL := strings.TrimSpace(getenv("DATABASE_URL"))
@@ -57,9 +196,16 @@ func LoadWorkerConfig(getenv func(string) string) (WorkerConfig, error) {
 		if dbPort == "" {
 			dbPort = "5432"
 		}
-		sslMode := strings.TrimSpace(getenv("DB_SSLMODE"))
+		sslMode := strings.ToLower(strings.TrimSpace(getenv("DB_SSLMODE")))
 		if sslMode == "" {
-			sslMode = "disable"
+			if environment == "production" || environment == "staging" {
+				sslMode = "require"
+			} else {
+				sslMode = "disable"
+			}
+		}
+		if !allowedDBSSLModes[sslMode] {
+			return WorkerConfig{}, fmt.Errorf("worker config: invalid DB_SSLMODE %q", sslMode)
 		}
 		if dbHost != "" && dbName != "" && dbUser != "" {
 			u := url.URL{
@@ -71,9 +217,6 @@ func LoadWorkerConfig(getenv func(string) string) (WorkerConfig, error) {
 			}
 			dbURL = u.String()
 		}
-	}
-	if dbURL == "" {
-		return WorkerConfig{}, errors.New("worker config: DATABASE_URL (or DB_HOST/DB_USER/DB_NAME) is required")
 	}
 
 	redisURL := strings.TrimSpace(getenv("REDIS_URL"))
@@ -87,12 +230,6 @@ func LoadWorkerConfig(getenv func(string) string) (WorkerConfig, error) {
 			}
 			redisAddr = net.JoinHostPort(host, port)
 		}
-	}
-	if redisURL == "" && redisAddr == "" {
-		return WorkerConfig{}, errors.New("worker config: REDIS_URL (or REDIS_ADDR / REDIS_HOST) is required")
-	}
-	if _, err := parseRedisConnOpt(redisURL, redisAddr, redisPassword); err != nil {
-		return WorkerConfig{}, err
 	}
 
 	concurrency := 10
@@ -111,6 +248,11 @@ func LoadWorkerConfig(getenv func(string) string) (WorkerConfig, error) {
 			return WorkerConfig{}, fmt.Errorf("worker config: WORKER_SHUTDOWN_TIMEOUT must be a positive duration, got %q", raw)
 		}
 		shutdownTimeout = d
+	}
+
+	stkRecoveryCron := strings.TrimSpace(getenv("STK_RECOVERY_CRON"))
+	if stkRecoveryCron == "" {
+		stkRecoveryCron = jobs.DefaultSTKRecoveryCron
 	}
 
 	retentionDays := jobs.DefaultPurgeRetentionDays
@@ -136,7 +278,13 @@ func LoadWorkerConfig(getenv func(string) string) (WorkerConfig, error) {
 		enablePurge = b
 	}
 
-	return WorkerConfig{
+	darajaEnv := strings.ToLower(strings.TrimSpace(getenv("DARAJA_ENVIRONMENT")))
+	if darajaEnv == "" {
+		darajaEnv = "sandbox"
+	}
+
+	cfg := WorkerConfig{
+		Environment:   environment,
 		DatabaseURL:   dbURL,
 		RedisURL:      redisURL,
 		RedisAddr:     redisAddr,
@@ -146,16 +294,23 @@ func LoadWorkerConfig(getenv func(string) string) (WorkerConfig, error) {
 			APIKey:   strings.TrimSpace(getenv("AFRICASTALKING_API_KEY")),
 			SenderID: strings.TrimSpace(getenv("AFRICASTALKING_SENDER_ID")),
 		},
-		DarajaBaseURL:        strings.TrimSpace(getenv("DARAJA_BASE_URL")),
-		DarajaConsumerKey:    strings.TrimSpace(getenv("DARAJA_CONSUMER_KEY")),
-		DarajaConsumerSecret: strings.TrimSpace(getenv("DARAJA_CONSUMER_SECRET")),
-		DarajaCallbackURL:    strings.TrimSpace(getenv("DARAJA_CALLBACK_URL")),
-		Concurrency:          concurrency,
-		ShutdownTimeout:      shutdownTimeout,
-		PurgeRetentionDays:   retentionDays,
-		PurgeCron:            purgeCron,
-		EnablePurgeScheduler: enablePurge,
-	}, nil
+		DarajaEnvironment:          darajaEnv,
+		DarajaBaseURL:              strings.TrimSpace(getenv("DARAJA_BASE_URL")),
+		DarajaConsumerKey:          strings.TrimSpace(getenv("DARAJA_CONSUMER_KEY")),
+		DarajaConsumerSecret:       strings.TrimSpace(getenv("DARAJA_CONSUMER_SECRET")),
+		DarajaCallbackURL:          strings.TrimSpace(getenv("DARAJA_CALLBACK_URL")),
+		DarajaPasskeyEncryptionKey: strings.TrimSpace(getenv("DARAJA_PASSKEY_ENCRYPTION_KEY")),
+		Concurrency:                concurrency,
+		ShutdownTimeout:            shutdownTimeout,
+		STKRecoveryCron:            stkRecoveryCron,
+		PurgeRetentionDays:         retentionDays,
+		PurgeCron:                  purgeCron,
+		EnablePurgeScheduler:       enablePurge,
+	}
+	if err := cfg.Validate(); err != nil {
+		return WorkerConfig{}, err
+	}
+	return cfg, nil
 }
 
 func parseRedisConnOpt(redisURL, redisAddr, redisPassword string) (asynq.RedisConnOpt, error) {
@@ -185,12 +340,31 @@ func pingRedis(ctx context.Context, opt asynq.RedisConnOpt) error {
 	return nil
 }
 
-// RunWorker initializes all dependencies, verifies PostgreSQL and Redis
-// connectivity, runs the Asynq server (and scheduler when enabled), and shuts
+// RunWorker validates configuration and dependencies, verifies PostgreSQL and
+// Redis connectivity, wires Daraja passkey decryption, starts the Asynq worker
+// server and scheduler (including recurring stranded-STK recovery), and shuts
 // down cleanly on context cancellation. Any startup or runtime error is returned.
 func RunWorker(ctx context.Context, cfg WorkerConfig, purger jobs.UnverifiedSubmissionPurger, logger *slog.Logger) error {
 	if logger == nil {
 		logger = slog.Default()
+	}
+
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+
+	if cfg.EnablePurgeScheduler && purger == nil {
+		return errors.New("worker: ENABLE_PURGE_SCHEDULER is true but no onboarding purger is wired")
+	}
+
+	passkeyCipher, err := billing.NewPasskeyCipher(cfg.DarajaPasskeyEncryptionKey)
+	if err != nil {
+		return fmt.Errorf("worker: init daraja passkey decryptor: %w", err)
+	}
+
+	smsClient, err := notifications.NewSMSDispatcher(cfg.SMSConfig, &http.Client{Timeout: 10 * time.Second}, logger)
+	if err != nil {
+		return fmt.Errorf("worker: init sms dispatcher: %w", err)
 	}
 
 	redisOpt, err := parseRedisConnOpt(cfg.RedisURL, cfg.RedisAddr, cfg.RedisPassword)
@@ -221,30 +395,25 @@ func RunWorker(ctx context.Context, cfg WorkerConfig, purger jobs.UnverifiedSubm
 	}
 	tenantDB := tenantAdapter.AsContractsTenantDB()
 
-	smsClient, err := notifications.NewSMSDispatcher(cfg.SMSConfig, &http.Client{Timeout: 10 * time.Second}, logger)
+	queueProducer, err := jobs.NewClientWithRedis(redisOpt)
 	if err != nil {
-		return fmt.Errorf("worker: init sms dispatcher: %w", err)
+		return fmt.Errorf("worker: init queue producer: %w", err)
 	}
-
-	if cfg.EnablePurgeScheduler && purger == nil {
-		return errors.New("worker: ENABLE_PURGE_SCHEDULER is true but no onboarding purger is wired")
-	}
-
-	asynqClient := asynq.NewClient(redisOpt)
-	defer func() { _ = asynqClient.Close() }()
-	queueProducer := jobs.NewClient(asynqClient)
+	defer func() { _ = queueProducer.Close() }()
 
 	darajaClient := &billing.HTTPDarajaClient{
 		BaseURL:        cfg.DarajaBaseURL,
 		ConsumerKey:    cfg.DarajaConsumerKey,
 		ConsumerSecret: cfg.DarajaConsumerSecret,
 		CallbackURL:    cfg.DarajaCallbackURL,
+		DecryptPasskey: passkeyCipher.Decrypt,
 		HTTPClient:     &http.Client{Timeout: 15 * time.Second},
 		Now:            time.Now,
 	}
 
 	billingSvc := &billing.Service{
 		DB:        tenantDB,
+		SystemDB:  tenantAdapter.WithSchoolTx,
 		Audit:     billing.NewPostgresAuditLogger(),
 		Notifier:  &notifications.Service{DB: tenantDB},
 		Daraja:    darajaClient,
@@ -255,6 +424,8 @@ func RunWorker(ctx context.Context, cfg WorkerConfig, purger jobs.UnverifiedSubm
 	workerDeps := jobs.WorkerDeps{
 		SMSDispatcher:  smsClient,
 		STKPoller:      billingSvc,
+		STKRecovery:    billingSvc,
+		SchoolLister:   tenantAdapter,
 		STKRescheduler: queueProducer,
 		TenantDB:       tenantAdapter,
 		Purger:         purger,
@@ -267,9 +438,17 @@ func RunWorker(ctx context.Context, cfg WorkerConfig, purger jobs.UnverifiedSubm
 	serverCfg := jobs.ServerConfigWithOptions(logger, cfg.Concurrency, cfg.ShutdownTimeout)
 	server := jobs.NewServer(redisOpt, serverCfg)
 
-	var scheduler *asynq.Scheduler
+	scheduler := jobs.NewScheduler(redisOpt, time.UTC)
+	recoveryEntryID, err := jobs.RegisterSTKRecoveryTask(scheduler, cfg.STKRecoveryCron)
+	if err != nil {
+		return fmt.Errorf("worker: register stk recovery scheduler: %w", err)
+	}
+	logger.Info("registered stranded stk poll recovery schedule",
+		slog.String("cron", cfg.STKRecoveryCron),
+		slog.String("timezone", "UTC"),
+		slog.String("entry_id", recoveryEntryID))
+
 	if cfg.EnablePurgeScheduler {
-		scheduler = jobs.NewScheduler(redisOpt, time.UTC)
 		entryID, err := jobs.RegisterSchedulerTasks(scheduler, cfg.PurgeRetentionDays, cfg.PurgeCron)
 		if err != nil {
 			return fmt.Errorf("worker: register purge scheduler: %w", err)
@@ -283,46 +462,54 @@ func RunWorker(ctx context.Context, cfg WorkerConfig, purger jobs.UnverifiedSubm
 		logger.Warn("unverified submissions purge scheduler disabled (ENABLE_PURGE_SCHEDULER=false or onboarding purger not wired)")
 	}
 
-	logger.Info("starting asynq worker server", slog.Int("concurrency", cfg.Concurrency))
+	logger.Info("starting asynq worker server",
+		slog.String("environment", cfg.Environment),
+		slog.String("daraja_environment", cfg.DarajaEnvironment),
+		slog.Int("concurrency", cfg.Concurrency))
 	if err := server.Start(mux); err != nil {
 		return fmt.Errorf("worker: start asynq server: %w", err)
 	}
 
-	if scheduler != nil {
-		logger.Info("starting asynq scheduler")
-		if err := scheduler.Start(); err != nil {
-			server.Shutdown()
-			return fmt.Errorf("worker: start asynq scheduler: %w", err)
-		}
+	logger.Info("starting asynq scheduler")
+	if err := scheduler.Start(); err != nil {
+		server.Shutdown()
+		return fmt.Errorf("worker: start asynq scheduler: %w", err)
 	}
 
 	<-ctx.Done()
 	logger.Info("shutdown signal received; draining in-flight tasks")
 
-	if scheduler != nil {
-		scheduler.Shutdown()
-	}
+	scheduler.Shutdown()
 	server.Shutdown()
 	logger.Info("worker stopped cleanly")
 	return nil
 }
 
-func main() {
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
-		Level: slog.LevelInfo,
-	}))
-
-	cfg, err := LoadWorkerConfig(os.Getenv)
-	if err != nil {
-		logger.Error("worker configuration error", slog.String("err", err.Error()))
-		os.Exit(1)
+func runMain(ctx context.Context, getenv func(string) string, logger *slog.Logger) int {
+	if logger == nil {
+		logger = slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+			Level: slog.LevelInfo,
+		}))
 	}
 
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer cancel()
+	cfg, err := LoadWorkerConfig(getenv)
+	if err != nil {
+		logger.Error("worker configuration error", slog.String("err", err.Error()))
+		return 1
+	}
 
 	if err := RunWorker(ctx, cfg, nil, logger); err != nil {
 		logger.Error("worker exited with error", slog.String("err", err.Error()))
-		os.Exit(1)
+		return 1
+	}
+	return 0
+}
+
+func main() {
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+
+	if code := runMain(ctx, os.Getenv, nil); code != 0 {
+		os.Exit(code)
 	}
 }

@@ -66,3 +66,32 @@ func (a *TenantDBAdapter) WithSchoolTx(ctx context.Context, schoolID string, fn 
 func (a *TenantDBAdapter) AsContractsTenantDB() contracts.TenantDB {
 	return contracts.TenantTxFunc(a.WithSchoolTx)
 }
+
+// ListSchoolIDs returns all school IDs from the top-level schools registry in
+// deterministic order so scheduled maintenance jobs (such as stranded STK poll
+// recovery) can iterate each school inside its own RLS-enforced tenant transaction.
+func (a *TenantDBAdapter) ListSchoolIDs(ctx context.Context) ([]string, error) {
+	if a == nil || a.pool == nil {
+		return nil, errors.New("jobs: database pool is nil")
+	}
+	rows, err := a.pool.Query(ctx, `SELECT id::text FROM schools ORDER BY id ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("jobs: list school ids: %w", err)
+	}
+	defer rows.Close()
+
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("jobs: scan school id: %w", err)
+		}
+		if contracts.ValidID(id) {
+			ids = append(ids, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("jobs: iterate school ids: %w", err)
+	}
+	return ids, nil
+}
