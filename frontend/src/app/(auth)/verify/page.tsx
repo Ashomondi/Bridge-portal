@@ -5,7 +5,7 @@ import { useRouter } from 'next/navigation';
 import { ShieldCheck, ArrowRight, Edit3, AlertCircle, Loader2 } from 'lucide-react';
 import { apiUrl, clearStoredAuth, getApiError, getCooldownSeconds, isMembership, readApiResponse, roleRoute, Membership } from '@/lib/auth';
 
-type Challenge = { phone: string; resend_at: number };
+type Challenge = { phone: string; resend_at: number; lockout?: boolean };
 
 type VerifyPayload = {
   token?: unknown;
@@ -14,12 +14,25 @@ type VerifyPayload = {
   memberships?: unknown;
 };
 
+function formatCountdown(seconds: number): string {
+  if (seconds >= 3600) {
+    const hours = Math.floor(seconds / 3600);
+    const minutes = Math.floor((seconds % 3600) / 60);
+    return `${hours}h ${minutes.toString().padStart(2, '0')}m`;
+  }
+  const minutes = Math.floor(seconds / 60);
+  const remainder = seconds % 60;
+  return `${minutes}:${remainder.toString().padStart(2, '0')}`;
+}
+
 export default function VerifyPage() {
   const [code, setCode] = useState(['', '', '', '', '', '']);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [phone, setPhone] = useState('');
   const [countdown, setCountdown] = useState(0);
+  const [resendAt, setResendAt] = useState<number | null>(null);
+  const [lockedOut, setLockedOut] = useState(false);
   const [memberships, setMemberships] = useState<Membership[] | null>(null);
   const router = useRouter();
   const inputRefs = useRef<(HTMLInputElement | null)[]>([]);
@@ -34,19 +47,24 @@ export default function VerifyPage() {
     try {
       const challenge = JSON.parse(raw) as Partial<Challenge>;
       if (typeof challenge.phone !== 'string' || typeof challenge.resend_at !== 'number') throw new Error('Invalid challenge');
-      const resendAt = challenge.resend_at;
       setPhone(challenge.phone);
-      setCountdown(Math.max(0, Math.ceil((resendAt - Date.now()) / 1000)));
-
-      const timer = window.setInterval(() => {
-        setCountdown(Math.max(0, Math.ceil((resendAt - Date.now()) / 1000)));
-      }, 1000);
-      return () => window.clearInterval(timer);
+      setResendAt(challenge.resend_at);
+      setLockedOut(challenge.lockout === true);
     } catch {
       sessionStorage.removeItem('pending_otp_challenge');
       router.replace('/login');
     }
   }, [router]);
+
+  useEffect(() => {
+    if (resendAt === null) return;
+    const updateCountdown = () => {
+      setCountdown(Math.max(0, Math.ceil((resendAt - Date.now()) / 1000)));
+    };
+    updateCountdown();
+    const timer = window.setInterval(updateCountdown, 1000);
+    return () => window.clearInterval(timer);
+  }, [resendAt]);
 
   const handlePaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
     const digits = e.clipboardData.getData('text').replace(/\D/g, '').slice(0, 6);
@@ -92,16 +110,19 @@ export default function VerifyPage() {
       if (!ok) {
         const cooldown = getCooldownSeconds(data);
         if (cooldown !== null) {
-          const resendAt = Date.now() + cooldown * 1000;
-          sessionStorage.setItem('pending_otp_challenge', JSON.stringify({ phone, resend_at: resendAt }));
-          setCountdown(cooldown);
+          const nextResendAt = Date.now() + cooldown * 1000;
+          const lockout = data.error?.code === 'SENDER_BLOCKED' || data.error?.code === 'IP_BLOCKED';
+          sessionStorage.setItem('pending_otp_challenge', JSON.stringify({ phone, resend_at: nextResendAt, lockout }));
+          setResendAt(nextResendAt);
+          setLockedOut(lockout);
         }
         throw new Error(getApiError(data, 'Unable to resend the code'));
       }
       const cooldown = getCooldownSeconds(data) ?? 60;
-      const resendAt = Date.now() + cooldown * 1000;
-      sessionStorage.setItem('pending_otp_challenge', JSON.stringify({ phone, resend_at: resendAt }));
-      setCountdown(cooldown);
+      const nextResendAt = Date.now() + cooldown * 1000;
+      sessionStorage.setItem('pending_otp_challenge', JSON.stringify({ phone, resend_at: nextResendAt }));
+      setResendAt(nextResendAt);
+      setLockedOut(false);
       setCode(['', '', '', '', '', '']);
       inputRefs.current[0]?.focus();
     } catch (err) {
@@ -271,7 +292,10 @@ export default function VerifyPage() {
 
                   <div className="text-center text-xs text-slate-500" aria-live="polite">
                     {countdown > 0 ? (
-                      <>Send a new code in <span className="font-semibold font-mono text-slate-700">0:{countdown < 10 ? `0${countdown}` : countdown}</span></>
+                      <>
+                        {lockedOut ? 'Too many requests. Try again in ' : 'Send a new code in '}
+                        <span className="font-semibold font-mono text-slate-700">{formatCountdown(countdown)}</span>
+                      </>
                     ) : (
                       <button
                         type="button"

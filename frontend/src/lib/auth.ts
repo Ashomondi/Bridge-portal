@@ -60,6 +60,7 @@ export type ApiResponse = {
   data?: unknown;
   memberships?: unknown;
   error?: {
+    code?: string;
     message?: string;
     details?: {
       cooldown_seconds?: number;

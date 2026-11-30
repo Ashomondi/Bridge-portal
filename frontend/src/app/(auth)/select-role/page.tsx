@@ -2,7 +2,7 @@
 
 import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
-import { usePathname, useRouter } from 'next/navigation';
+import { useRouter } from 'next/navigation';
 import {
   Bell,
   User,
@@ -11,11 +11,10 @@ import {
   BookOpen,
   Lock,
   HelpCircle,
-  LayoutGrid,
   Shield,
-  Settings as SettingsIcon,
 } from 'lucide-react';
 import { isMembership, Membership, roleRoute } from '@/lib/auth';
+import BottomNav from '@/components/layout/BottomNav';
 
 function roleLabel(role: string): string {
   const lower = role.toLowerCase();
@@ -24,15 +23,8 @@ function roleLabel(role: string): string {
   return role.replace(/_/g, ' ').replace(/\b\w/g, (letter) => letter.toUpperCase());
 }
 
-function navClass(active: boolean): string {
-  return `flex flex-col items-center gap-1 py-1 px-4 rounded-xl transition ${
-    active ? 'text-[#008272] font-semibold' : 'hover:text-slate-800'
-  }`;
-}
-
 export default function SelectRolePage() {
   const router = useRouter();
-  const pathname = usePathname();
   const [memberships, setMemberships] = useState<Membership[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -185,24 +177,7 @@ export default function SelectRolePage() {
         </div>
       </div>
 
-      <nav aria-label="Primary" className="w-full max-w-md bg-white border border-slate-200/90 rounded-2xl p-2 shadow-lg flex items-center justify-around text-xs font-medium text-slate-500 mb-2">
-        <Link href="/" aria-current={pathname === '/' ? 'page' : undefined} className={navClass(pathname === '/')}>
-          <LayoutGrid className="w-5 h-5" />
-          <span>Home</span>
-        </Link>
-        <Link href="/select-role" aria-current={pathname === '/select-role' ? 'page' : undefined} className={navClass(pathname === '/select-role')}>
-          <Users className="w-5 h-5" />
-          <span>Roles</span>
-        </Link>
-        <Link href="/settings" aria-current={pathname === '/settings' ? 'page' : undefined} className={navClass(pathname === '/settings')}>
-          <SettingsIcon className="w-5 h-5" />
-          <span>Settings</span>
-        </Link>
-        <Link href="/notifications" aria-current={pathname === '/notifications' ? 'page' : undefined} className={navClass(pathname === '/notifications')}>
-          <Bell className="w-5 h-5" />
-          <span>Alerts</span>
-        </Link>
-      </nav>
+      <BottomNav />
     </div>
   );
 }

@@ -31,26 +31,44 @@ function roleLabel(role?: string): string {
 
 export default function AccountSettingsPage() {
   const router = useRouter();
+  const replace = router.replace;
   const [newPhone, setNewPhone] = useState('');
   const [isChangingPhone, setIsChangingPhone] = useState(false);
   const [phoneMessage, setPhoneMessage] = useState('');
   const [user, setUser] = useState<SessionUser | null>(null);
   const [membership, setMembership] = useState<Membership | null>(null);
+  const [isAuthorized, setIsAuthorized] = useState(false);
 
   useEffect(() => {
-    try {
-      const storedUser = sessionStorage.getItem('auth_user');
-      if (storedUser) setUser(JSON.parse(storedUser) as SessionUser);
-    } catch {
-      setUser(null);
+    const token = sessionStorage.getItem('auth_token');
+    const storedUser = sessionStorage.getItem('auth_user');
+    const expiresAt = sessionStorage.getItem('auth_expires_at');
+    const expiry = expiresAt ? Date.parse(expiresAt) : NaN;
+
+    if (!token || !storedUser || !Number.isFinite(expiry) || expiry <= Date.now()) {
+      clearStoredAuth();
+      replace('/login');
+      return;
     }
+
+    try {
+      setUser(JSON.parse(storedUser) as SessionUser);
+      setIsAuthorized(true);
+    } catch {
+      clearStoredAuth();
+      replace('/login');
+      return;
+    }
+
     try {
       const storedMembership = sessionStorage.getItem('auth_membership');
       if (storedMembership) setMembership(JSON.parse(storedMembership) as Membership);
     } catch {
       setMembership(null);
     }
-  }, []);
+  }, [replace]);
+
+  if (!isAuthorized) return null;
 
   const displayName = user?.full_name?.trim() || 'Signed-in user';
   const initials = displayName

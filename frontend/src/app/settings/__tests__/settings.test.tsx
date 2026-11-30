@@ -1,5 +1,5 @@
 import type { ComponentProps } from 'react';
-import { render, screen } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import SettingsPage from '../page';
@@ -24,6 +24,11 @@ describe('SettingsPage', () => {
     sessionStorage.clear();
     nav.push.mockReset();
     nav.replace.mockReset();
+    sessionStorage.setItem('auth_token', 'token-123');
+    sessionStorage.setItem(
+      'auth_expires_at',
+      new Date(Date.now() + 3_600_000).toISOString(),
+    );
     sessionStorage.setItem(
       'auth_user',
       JSON.stringify({
@@ -70,5 +75,43 @@ describe('SettingsPage', () => {
     expect(sessionStorage.getItem('auth_user')).toBeNull();
     expect(sessionStorage.getItem('auth_membership')).toBeNull();
     expect(nav.push).toHaveBeenCalledWith('/login');
+  });
+
+  it('redirects unauthenticated visitors to login', async () => {
+    sessionStorage.clear();
+    render(<SettingsPage />);
+
+    await waitFor(() => expect(nav.replace).toHaveBeenCalledWith('/login'));
+    expect(screen.queryByText('This device • Active session')).not.toBeInTheDocument();
+  });
+
+  it('redirects expired sessions to login and clears the stored auth', async () => {
+    sessionStorage.setItem('auth_expires_at', new Date(Date.now() - 1000).toISOString());
+    render(<SettingsPage />);
+
+    await waitFor(() => expect(nav.replace).toHaveBeenCalledWith('/login'));
+    expect(sessionStorage.getItem('auth_token')).toBeNull();
+    expect(sessionStorage.getItem('auth_user')).toBeNull();
+  });
+
+  it('validates the new phone number before requesting a change', async () => {
+    const user = userEvent.setup();
+    render(<SettingsPage />);
+
+    await user.click(screen.getByRole('button', { name: /Change number/ }));
+    await user.type(screen.getByLabelText('New mobile number'), '123');
+    await user.click(screen.getByRole('button', { name: /Send code/ }));
+
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'Enter a valid Kenyan mobile number, for example 712 345 678.',
+    );
+
+    await user.clear(screen.getByLabelText('New mobile number'));
+    await user.type(screen.getByLabelText('New mobile number'), '712345678');
+    await user.click(screen.getByRole('button', { name: /Send code/ }));
+
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'Phone-change verification is not connected to the backend yet.',
+    );
   });
 });
