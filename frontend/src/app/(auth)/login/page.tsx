@@ -5,28 +5,54 @@ import { useRouter } from 'next/navigation';
 import { ShieldCheck, Phone, Loader2, ArrowRight } from 'lucide-react';
 import { apiUrl, getApiError, getCooldownSeconds, normalizeKenyanPhone, readApiResponse } from '@/lib/auth';
 
+type Cooldown = { phone: string; resend_at: number };
+
+function formatCountdown(seconds: number): string {
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  const remainder = seconds % 60;
+  return `${minutes}:${remainder.toString().padStart(2, '0')}`;
+}
+
 export default function LoginPage() {
   const [phoneNumber, setPhoneNumber] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [countdown, setCountdown] = useState(0);
+  const [cooldown, setCooldown] = useState<Cooldown | null>(null);
   const router = useRouter();
 
   useEffect(() => {
+    const raw = sessionStorage.getItem('pending_otp_challenge');
+    if (!raw) return;
+    try {
+      const parsed = JSON.parse(raw) as Partial<Cooldown>;
+      if (typeof parsed.phone !== 'string' || typeof parsed.resend_at !== 'number') return;
+      setCooldown({ phone: parsed.phone, resend_at: parsed.resend_at });
+    } catch {
+      setCooldown(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!cooldown) {
+      setCountdown(0);
+      return;
+    }
     const updateCountdown = () => {
-      const challenge = sessionStorage.getItem('pending_otp_challenge');
-      if (!challenge) return setCountdown(0);
-      try {
-        const parsed = JSON.parse(challenge) as { resend_at?: number };
-        setCountdown(Math.max(0, Math.ceil(((parsed.resend_at || 0) - Date.now()) / 1000)));
-      } catch {
-        setCountdown(0);
-      }
+      setCountdown(Math.max(0, Math.ceil((cooldown.resend_at - Date.now()) / 1000)));
     };
     updateCountdown();
     const timer = window.setInterval(updateCountdown, 1000);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [cooldown]);
+
+  useEffect(() => {
+    const normalizedPhone = normalizeKenyanPhone(phoneNumber);
+    if (!cooldown || !normalizedPhone || normalizedPhone === cooldown.phone) return;
+    setCooldown(null);
+    sessionStorage.removeItem('pending_otp_challenge');
+  }, [phoneNumber, cooldown]);
 
   const handleRequestOTP = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -47,19 +73,17 @@ export default function LoginPage() {
       });
       const { ok, data } = await readApiResponse(res);
       if (!ok) {
-        const cooldown = getCooldownSeconds(data);
-        if (cooldown !== null) {
-          const resendAt = Date.now() + cooldown * 1000;
-          sessionStorage.setItem('pending_otp_challenge', JSON.stringify({ phone: normalizedPhone, resend_at: resendAt }));
-          setCountdown(cooldown);
+        const cooldownSeconds = getCooldownSeconds(data);
+        if (cooldownSeconds !== null) {
+          setCooldown({ phone: normalizedPhone, resend_at: Date.now() + cooldownSeconds * 1000 });
         }
         throw new Error(getApiError(data, 'Failed to dispatch SMS OTP'));
       }
 
-      const cooldown = getCooldownSeconds(data) ?? 60;
-      const resendAt = Date.now() + cooldown * 1000;
+      const cooldownSeconds = getCooldownSeconds(data) ?? 60;
+      const resendAt = Date.now() + cooldownSeconds * 1000;
       sessionStorage.setItem('pending_otp_challenge', JSON.stringify({ phone: normalizedPhone, resend_at: resendAt }));
-      setCountdown(cooldown);
+      setCooldown({ phone: normalizedPhone, resend_at: resendAt });
       router.replace('/verify');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'An error occurred. Please check your connection.');
@@ -142,7 +166,7 @@ export default function LoginPage() {
                     />
                   </div>
                   <p className="text-xs text-slate-500 mt-2" aria-live="polite">
-                    {countdown > 0 ? `Resend available in ${countdown}s` : 'You can ask for a new code once a minute.'}
+                    {countdown > 0 ? `Resend available in ${formatCountdown(countdown)}` : 'You can ask for a new code once a minute.'}
                   </p>
                 </div>
 

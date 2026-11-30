@@ -64,8 +64,7 @@ export async function readApiResponse(res: Response): Promise<{ ok: boolean; dat
     if (contentType.includes('application/json')) {
       data = await res.json();
     } else {
-      const text = await res.text();
-      data = text ? { error: { message: text } } : null;
+      data = null;
     }
   } catch {
     data = null;

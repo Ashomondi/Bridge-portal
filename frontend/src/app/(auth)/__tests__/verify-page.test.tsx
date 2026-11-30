@@ -195,10 +195,12 @@ describe("VerifyPage", () => {
     expect(screen.getByText("Nairobi High")).toBeInTheDocument();
     expect(screen.getByText("Mombasa Girls")).toBeInTheDocument();
     expect(screen.getByText("school-3")).toBeInTheDocument();
+    expect(sessionStorage.getItem("auth_token")).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: /Nairobi High/ }));
 
     expect(navigation.replace).toHaveBeenCalledWith("/teacher");
+    expect(sessionStorage.getItem("auth_token")).toBe("token-123");
     expect(
       JSON.parse(sessionStorage.getItem("auth_membership") || "{}"),
     ).toMatchObject({ role: "teacher", school_name: "Nairobi High" });
@@ -236,9 +238,12 @@ describe("VerifyPage", () => {
     expect(screen.getByRole("alert")).toHaveTextContent(
       "No portal is configured for the roles on this account.",
     );
+    expect(sessionStorage.getItem("auth_token")).toBeNull();
 
+    sessionStorage.setItem("auth_token", "stale-token");
     fireEvent.click(screen.getByRole("button", { name: /back to sign in/i }));
 
+    expect(sessionStorage.getItem("auth_token")).toBeNull();
     expect(sessionStorage.getItem("pending_otp_challenge")).toBeNull();
     expect(navigation.replace).toHaveBeenCalledWith("/login");
   });

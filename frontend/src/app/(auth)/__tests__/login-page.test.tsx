@@ -65,6 +65,7 @@ describe("LoginPage", () => {
       "Please wait 2 seconds",
     );
     expect(screen.getByText("Resend available in 2s")).toBeInTheDocument();
+    expect(sessionStorage.getItem("pending_otp_challenge")).toBeNull();
     expect(screen.getByRole("button", { name: /send code/i })).toBeDisabled();
 
     act(() => {
@@ -77,6 +78,43 @@ describe("LoginPage", () => {
     });
     expect(screen.getByText("You can ask for a new code once a minute.")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /send code/i })).toBeEnabled();
+  });
+
+  it("unblocks submission when the phone number is edited after a 429", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        jsonResponse(
+          {
+            status: "error",
+            error: {
+              code: "SENDER_BLOCKED",
+              message: "Too many requests. Try again later.",
+              details: { retry_after_seconds: 60 },
+            },
+          },
+          429,
+        ),
+      ),
+    );
+
+    render(<LoginPage />);
+    fireEvent.change(screen.getByLabelText(/mobile number/i), {
+      target: { value: "712345678" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /send code/i }));
+    await flushPromises();
+
+    expect(screen.getByRole("button", { name: /send code/i })).toBeDisabled();
+
+    fireEvent.change(screen.getByLabelText(/mobile number/i), {
+      target: { value: "723456789" },
+    });
+    await flushPromises();
+
+    expect(screen.getByText("You can ask for a new code once a minute.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /send code/i })).toBeEnabled();
+    expect(sessionStorage.getItem("pending_otp_challenge")).toBeNull();
   });
 
   it("uses the cooldown returned by a successful OTP request", async () => {

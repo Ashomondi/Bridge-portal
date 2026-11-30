@@ -6,6 +6,7 @@ import { ShieldCheck, ArrowLeft, ArrowRight, Edit3, AlertCircle, Loader2 } from 
 import { apiUrl, getApiError, getCooldownSeconds, readApiResponse, roleRoute, Membership } from '@/lib/auth';
 
 type Challenge = { phone: string; resend_at: number };
+type PendingAuth = { token: string; expires_at: string; user: unknown };
 
 function formatCountdown(seconds: number): string {
   const minutes = Math.floor(seconds / 60);
@@ -20,6 +21,13 @@ function clearStoredAuth() {
   sessionStorage.removeItem('auth_membership');
 }
 
+function storeAuth(auth: PendingAuth, membership: Membership) {
+  sessionStorage.setItem('auth_token', auth.token);
+  sessionStorage.setItem('auth_expires_at', auth.expires_at);
+  sessionStorage.setItem('auth_user', JSON.stringify(auth.user));
+  sessionStorage.setItem('auth_membership', JSON.stringify(membership));
+}
+
 export default function VerifyPage() {
   const [code, setCode] = useState(['', '', '', '', '', '']);
   const [loading, setLoading] = useState(false);
@@ -28,6 +36,7 @@ export default function VerifyPage() {
   const [countdown, setCountdown] = useState(0);
   const [resendAt, setResendAt] = useState<number | null>(null);
   const [memberships, setMemberships] = useState<Membership[] | null>(null);
+  const [pendingAuth, setPendingAuth] = useState<PendingAuth | null>(null);
   const router = useRouter();
   const inputRefs = useRef<(HTMLInputElement | null)[]>([]);
 
@@ -150,26 +159,23 @@ export default function VerifyPage() {
         : [];
 
       sessionStorage.removeItem('pending_otp_challenge');
+      clearStoredAuth();
       if (activeMemberships.length === 0) {
-        clearStoredAuth();
         setError('No active school membership is available for this account.');
         return;
       }
 
-      sessionStorage.setItem('auth_token', payload.token);
-      sessionStorage.setItem('auth_expires_at', payload.expires_at);
-      sessionStorage.setItem('auth_user', JSON.stringify(payload.user));
-
+      const auth: PendingAuth = { token: payload.token, expires_at: payload.expires_at, user: payload.user };
       if (activeMemberships.length === 1) {
         const route = roleRoute(activeMemberships[0].role);
         if (route) {
-          sessionStorage.setItem('auth_membership', JSON.stringify(activeMemberships[0]));
+          storeAuth(auth, activeMemberships[0]);
           router.replace(route);
         } else {
-          clearStoredAuth();
           setError(`No portal is configured for the ${activeMemberships[0].role || 'assigned'} role.`);
         }
       } else {
+        setPendingAuth(auth);
         setMemberships(activeMemberships);
         if (!activeMemberships.some((membership) => roleRoute(membership.role))) {
           setError('No portal is configured for the roles on this account.');
@@ -188,7 +194,11 @@ export default function VerifyPage() {
       setError(`No portal is configured for the ${membership.role || 'assigned'} role.`);
       return;
     }
-    sessionStorage.setItem('auth_membership', JSON.stringify(membership));
+    if (!pendingAuth) {
+      setError('Your verification session has expired. Request a new code.');
+      return;
+    }
+    storeAuth(pendingAuth, membership);
     router.replace(route);
   };
 
@@ -246,6 +256,7 @@ export default function VerifyPage() {
                   type="button"
                   onClick={() => {
                     sessionStorage.removeItem('pending_otp_challenge');
+                    clearStoredAuth();
                     router.replace('/login');
                   }}
                   className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#008272] hover:underline"
@@ -326,6 +337,7 @@ export default function VerifyPage() {
                     type="button"
                     onClick={() => {
                       sessionStorage.removeItem('pending_otp_challenge');
+                      clearStoredAuth();
                       router.replace('/login');
                     }}
                     className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#008272] hover:underline"

@@ -34,7 +34,8 @@ describe('API response helpers', () => {
     const htmlResponse = new Response('<html>Bad gateway</html>', { status: 502, headers: { 'content-type': 'text/html' } });
     const html = await readApiResponse(htmlResponse);
     expect(html.ok).toBe(false);
-    expect(html.data.error.message).toBe('<html>Bad gateway</html>');
+    expect(html.data).toBeNull();
+    expect(getApiError(html.data, 'Something went wrong. Please try again.')).toBe('Something went wrong. Please try again.');
   });
 
   it('maps recognized roles to existing portals', () => {
