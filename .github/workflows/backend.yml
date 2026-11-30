@@ -36,6 +36,14 @@ jobs:
         with:
           go-version-file: backend/go.mod
           cache-dependency-path: backend/go.sum
+      - name: Install PostgreSQL client
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+      - name: Apply migrations
+        run: |
+          for f in ../migrations/*_init_schema.up.sql ../migrations/*_r1_*.up.sql; do
+            echo "Applying $f"
+            psql "$DEV05_TEST_DATABASE_URL" --set ON_ERROR_STOP=on -f "$f"
+          done
       - run: go mod verify
       - run: go build ./...
       - run: go test -count=1 -v ./...

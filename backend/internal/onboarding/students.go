@@ -110,15 +110,27 @@ func (s *Service) handleAdmitStudent(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 
-		var guardianUserID string
+		var (
+			guardianUserID string
+			guardianActive bool
+		)
 		if err := tx.QueryRowContext(ctx,
-			`INSERT INTO users (phone_number, full_name, is_active)
-			 VALUES ($1, $2, TRUE)
-			 ON CONFLICT (phone_number) DO UPDATE
-			   SET full_name = EXCLUDED.full_name, is_active = TRUE, updated_at = NOW()
-			 RETURNING id::text`,
-			req.GuardianPhone, req.GuardianName).Scan(&guardianUserID); err != nil {
-			return err
+			`SELECT id::text, is_active FROM users WHERE phone_number = $1`,
+			req.GuardianPhone).Scan(&guardianUserID, &guardianActive); err != nil {
+			if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			// Non-destructive insert: never overwrite an existing account's
+			// identity or reactivate a suspended one.
+			if err := tx.QueryRowContext(ctx,
+				`INSERT INTO users (phone_number, full_name, is_active)
+				 VALUES ($1, $2, TRUE)
+				 RETURNING id::text`,
+				req.GuardianPhone, req.GuardianName).Scan(&guardianUserID); err != nil {
+				return err
+			}
+		} else if !guardianActive {
+			return errUserSuspended
 		}
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO memberships (school_id, user_id, role, status)
@@ -163,6 +175,9 @@ func (s *Service) handleAdmitStudent(w http.ResponseWriter, r *http.Request) {
 		return
 	case errors.Is(err, errNoCurrentAcademicYear):
 		middleware.RespondError(w, http.StatusConflict, "SETUP_REQUIRED", "Complete the school setup wizard before admitting students.")
+		return
+	case errors.Is(err, errUserSuspended):
+		middleware.RespondError(w, http.StatusConflict, "USER_SUSPENDED", "That guardian account is suspended. Reactivate it before admission.")
 		return
 	}
 	if isUniqueViolation(err) {

@@ -6,24 +6,39 @@ import (
 )
 
 func TestDefaultStaffWindow(t *testing.T) {
+	// 13:45 UTC is 16:45 EAT, still inside today's 08:00-18:00 EAT window.
 	now := time.Date(2026, 11, 5, 13, 45, 0, 0, time.UTC)
 	start, end := defaultStaffWindow(now)
 
-	wantStart := time.Date(2026, 11, 5, 8, 0, 0, 0, time.UTC)
-	wantEnd := time.Date(2026, 11, 5, 18, 0, 0, 0, time.UTC)
+	wantStart := time.Date(2026, 11, 5, 5, 0, 0, 0, time.UTC) // 08:00 EAT
+	wantEnd := time.Date(2026, 11, 5, 15, 0, 0, 0, time.UTC)  // 18:00 EAT
+	if !start.Equal(wantStart) || !end.Equal(wantEnd) {
+		t.Fatalf("window = %v..%v, want %v..%v", start, end, wantStart, wantEnd)
+	}
+}
+
+func TestDefaultStaffWindowRollsWhenClosed(t *testing.T) {
+	// 20:00 UTC is 23:00 EAT, past today's close; expect tomorrow's window.
+	now := time.Date(2026, 11, 5, 20, 0, 0, 0, time.UTC)
+	start, end := defaultStaffWindow(now)
+
+	wantStart := time.Date(2026, 11, 6, 5, 0, 0, 0, time.UTC) // 08:00 EAT next day
+	wantEnd := time.Date(2026, 11, 6, 15, 0, 0, 0, time.UTC)  // 18:00 EAT next day
 	if !start.Equal(wantStart) || !end.Equal(wantEnd) {
 		t.Fatalf("window = %v..%v, want %v..%v", start, end, wantStart, wantEnd)
 	}
 }
 
 func TestParseStaffWindowDefaults(t *testing.T) {
-	now := time.Date(2026, 11, 5, 20, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 11, 5, 6, 0, 0, 0, time.UTC) // 09:00 EAT
 	start, end, err := parseStaffWindow("", "", now)
 	if err != nil {
 		t.Fatalf("parseStaffWindow: %v", err)
 	}
-	if start.Hour() != 8 || end.Hour() != 18 {
-		t.Fatalf("default window = %v..%v", start, end)
+	wantStart := time.Date(2026, 11, 5, 5, 0, 0, 0, time.UTC) // 08:00 EAT
+	wantEnd := time.Date(2026, 11, 5, 15, 0, 0, 0, time.UTC)  // 18:00 EAT
+	if !start.Equal(wantStart) || !end.Equal(wantEnd) {
+		t.Fatalf("default window = %v..%v, want %v..%v", start, end, wantStart, wantEnd)
 	}
 }
 

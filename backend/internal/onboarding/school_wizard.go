@@ -326,6 +326,14 @@ func (s *Service) handleSetupWizard(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 	err = database.WithTenantTx(ctx, s.db, identity.SchoolID, func(tx *sql.Tx) error {
+		// Serialise concurrent setup runs for the same school. The partial
+		// unique indexes on academic_years/terms are the backstop.
+		if _, err := tx.ExecContext(ctx,
+			`SELECT pg_advisory_xact_lock(hashtext($1), hashtext('school_setup'))`,
+			identity.SchoolID); err != nil {
+			return err
+		}
+
 		result, err := tx.ExecContext(ctx,
 			`UPDATE school_profile
 			    SET contact_phone = $2, contact_email = $3,
@@ -352,6 +360,15 @@ func (s *Service) handleSetupWizard(w http.ResponseWriter, r *http.Request) {
 			 ON CONFLICT (school_id, year) DO UPDATE SET is_current = TRUE
 			 RETURNING id::text`,
 			identity.SchoolID, parsed.academicYear).Scan(&academicYearID); err != nil {
+			return err
+		}
+
+		// Clear the current term from prior academic years so only one term
+		// per school is current (the partial unique index enforces this).
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE terms SET is_current = FALSE
+			  WHERE school_id = $1 AND academic_year_id <> $2`,
+			identity.SchoolID, academicYearID); err != nil {
 			return err
 		}
 
@@ -399,18 +416,10 @@ func (s *Service) handleSetupWizard(w http.ResponseWriter, r *http.Request) {
 		}
 
 		for _, dormitory := range parsed.dormitories {
-			var existingID string
-			if err := tx.QueryRowContext(ctx,
-				`SELECT id::text FROM dormitories WHERE school_id = $1 AND LOWER(name) = LOWER($2)`,
-				identity.SchoolID, dormitory.Name).Scan(&existingID); err != nil && err != sql.ErrNoRows {
-				return err
-			}
-			if existingID != "" {
-				continue
-			}
 			if _, err := tx.ExecContext(ctx,
 				`INSERT INTO dormitories (school_id, name, gender, capacity)
-				 VALUES ($1, $2, $3, $4)`,
+				 VALUES ($1, $2, $3, $4)
+				 ON CONFLICT (school_id, (lower(name))) DO NOTHING`,
 				identity.SchoolID, dormitory.Name, dormitory.Gender, dormitory.Capacity); err != nil {
 				return err
 			}
@@ -437,6 +446,10 @@ func (s *Service) handleSetupWizard(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if errors.Is(err, errSchoolProfileMissing) {
 			middleware.RespondError(w, http.StatusConflict, "SCHOOL_NOT_PROVISIONED", "The school profile has not been provisioned.")
+			return
+		}
+		if isUniqueViolation(err) {
+			middleware.RespondError(w, http.StatusConflict, "SETUP_CONFLICT", "Another setup request is in progress. Retry.")
 			return
 		}
 		middleware.RespondError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Unable to complete school setup.")

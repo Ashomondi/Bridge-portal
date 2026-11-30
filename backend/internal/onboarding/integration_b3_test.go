@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"testing"
 	"time"
 
@@ -21,7 +20,7 @@ import (
 // provisioning, QR creation, verifier delegation, public submission, approval
 // with document deletion, and rejection (AC-BE-A03/04/05/06).
 func TestParentRegistrationVerification(t *testing.T) {
-	dsn := os.Getenv("TEST_DATABASE_DSN")
+	dsn := testDatabaseDSN()
 	if dsn == "" {
 		t.Skip("set TEST_DATABASE_DSN to run the onboarding integration test")
 	}

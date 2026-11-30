@@ -22,12 +22,16 @@ const (
 	phoneChangePurpose = "phone_change"
 	phoneChangeMessage = "Your Ikonex Academy login code is %s. It expires in 5 minutes."
 	phoneChangedAlert  = "Your Ikonex Academy registered phone number was changed. If this was not you, contact your school immediately."
+
+	// maxPhoneChangeOTPAttempts mirrors the auth OTP limit.
+	maxPhoneChangeOTPAttempts = 5
 )
 
 var (
-	errOTPInvalid = errors.New("onboarding: OTP is invalid or expired")
-	errPhoneTaken = errors.New("onboarding: phone number already belongs to another account")
-	errOTPReused  = errors.New("onboarding: OTP has already been used")
+	errOTPInvalid          = errors.New("onboarding: OTP is invalid or expired")
+	errPhoneTaken          = errors.New("onboarding: phone number already belongs to another account")
+	errOTPReused           = errors.New("onboarding: OTP has already been used")
+	errOTPAttemptsExceeded = errors.New("onboarding: too many incorrect OTP attempts")
 )
 
 type phoneChangeRequestOTPRequest struct {
@@ -127,6 +131,10 @@ func (s *Service) handlePhoneChangeConfirm(w http.ResponseWriter, r *http.Reques
 		middleware.RespondError(w, http.StatusUnprocessableEntity, "INVALID_OTP", "The OTP must be 6 digits.")
 		return
 	}
+	if s.auth == nil {
+		middleware.RespondError(w, http.StatusServiceUnavailable, "AUTH_UNAVAILABLE", "OTP verification is not configured.")
+		return
+	}
 
 	ctx := r.Context()
 	var (
@@ -139,6 +147,16 @@ func (s *Service) handlePhoneChangeConfirm(w http.ResponseWriter, r *http.Reques
 			return errOTPInvalid
 		}
 		if subtle.ConstantTimeCompare([]byte(storedHash), []byte(s.auth.HashOTP(req.OTP))) != 1 {
+			// Increment on the shared connection: the tenant tx rolls back
+			// when we return errOTPInvalid, so an in-tx increment would be
+			// lost and the attempt limit could never be reached.
+			attempts, err := s.recordPhoneChangeAttempt(ctx, requestID)
+			if err != nil {
+				return err
+			}
+			if attempts >= maxPhoneChangeOTPAttempts {
+				return errOTPAttemptsExceeded
+			}
 			return errOTPInvalid
 		}
 		result, err := tx.ExecContext(ctx,
@@ -206,6 +224,11 @@ func (s *Service) handlePhoneChangeConfirm(w http.ResponseWriter, r *http.Reques
 	})
 
 	switch {
+	case errors.Is(err, errOTPAttemptsExceeded):
+		middleware.RespondErrorDetails(w, http.StatusTooManyRequests, "OTP_ATTEMPTS_EXCEEDED",
+			"Too many incorrect attempts. Request a new code.",
+			map[string]any{"max_attempts": maxPhoneChangeOTPAttempts})
+		return
 	case errors.Is(err, errOTPInvalid), errors.Is(err, errOTPReused):
 		middleware.RespondError(w, http.StatusUnauthorized, "INVALID_OTP", "The OTP is invalid or has expired.")
 		return
@@ -243,6 +266,20 @@ func latestPhoneChangeOTP(ctx context.Context, tx *sql.Tx, phone string) (string
 		  ORDER BY created_at DESC LIMIT 1`,
 		phone, phoneChangePurpose).Scan(&id, &hash)
 	return id, hash, err
+}
+
+// recordPhoneChangeAttempt increments the failed-attempt counter on the shared
+// connection. It consumes the OTP once the maximum is reached and returns the
+// new attempt count.
+func (s *Service) recordPhoneChangeAttempt(ctx context.Context, requestID string) (int, error) {
+	var attempts int
+	err := s.db.QueryRowContext(ctx,
+		`UPDATE otp_requests
+		    SET failed_attempts = failed_attempts + 1,
+		        consumed_at = CASE WHEN failed_attempts + 1 >= $2 THEN NOW() ELSE consumed_at END
+		  WHERE id = $1
+		  RETURNING failed_attempts`, requestID, maxPhoneChangeOTPAttempts).Scan(&attempts)
+	return attempts, err
 }
 
 func (s *Service) phoneTakenByOther(ctx context.Context, phone, userID string) (bool, error) {

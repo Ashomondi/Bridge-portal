@@ -139,21 +139,31 @@ endpoints. All other onboarding endpoints below are still contracts.
   `{ "phone_number": "+254712345678", "otp": "123456" }` →
   `{ "status": "success", "data": { "token": "<jwt>", "expires_at": "<rfc3339>", "user": {...}, "memberships": [...] } }`.
   Five wrong attempts consume the OTP.
-- `POST /api/v1/staff-invites` (permission: `staff.invites.create`)
-- `POST /api/v1/staff-applications/{id}/review` (permission:
-  `staff.applications.review`; verifier checks documents in person)
+- `POST /api/v1/staff-invites` (permission: `staff.invites.create`; random QR
+  token, default 08:00–18:00 East Africa Time, rolls to the next day when the
+  current window has closed; adjustable and revocable; rejects privileged and
+  unknown roles) and `POST /api/v1/staff-invites/{id}/revoke`. A staff invite
+  is redeemed through the public `POST /api/v1/registrations` flow and approved
+  with `POST /api/v1/registrations/{id}/verify`: approval creates the staff
+  account/membership for the invited role, consumes the invite (`status='used'`),
+  and requires the applicant phone to match the invite. It never creates a
+  student or enrolment.
 - `POST /api/v1/parent-qr` (generate, valid 12 hours; token embeds the school id) and
   `POST /api/v1/parent-qr/{id}/revoke` (permission: `parents.qr.manage`; dean,
-  principal, deputy; revoking expires any linked delegated verifier badges)
+  principal, deputy; revoking expires any linked delegated verifier badges).
+  Revoking an already-revoked QR is idempotent: it returns
+  `{ "revoked": true, "already_revoked": true }` and writes no extra audit row.
 - `POST /api/v1/registrations` (public; parent or staff submission via a QR token;
   creates a *pending* record with no data access and no student link). An
   invalid, expired or revoked QR returns `410 Gone`; an existing admission
   number sets `is_duplicate_flag`.
 - `POST /api/v1/registrations/{id}/verify` (permission: `registrations.verify`;
   held by staff verifiers, delegable for the QR's active window). `approve`
-  creates the user/student/enrolment/guardian records, deletes the uploaded
-  document bytes, keeps a `verification_records` row and triggers the billing
-  hook; `reject` deletes the document and schedules the submission for purge.
+  for a parent submission creates the user/student/enrolment/guardian records,
+  deletes the uploaded document bytes, keeps a `verification_records` row and
+  triggers the billing hook; for a staff submission it creates the staff
+  membership instead and creates no student. `reject` deletes the document and
+  schedules the submission for purge.
 - `POST /api/v1/verifier-grants` (permission: `verifier.grant`; staff memberships
   only — a parent target returns `422`; the grant expires with the QR)
 - `POST /api/v1/students/admit` (permission: `students.admit`; manual first-load

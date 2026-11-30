@@ -23,6 +23,11 @@ var (
 	errDocumentTypeRequired  = errors.New("onboarding: a verified document type is required")
 	errNoCurrentAcademicYear = errors.New("onboarding: no current academic year")
 	errClassNotFound         = errors.New("onboarding: class not found for this school")
+	errUserSuspended         = errors.New("onboarding: user account is suspended")
+	errInviteNotFound        = errors.New("onboarding: staff invite not found")
+	errInviteNotPending      = errors.New("onboarding: staff invite is no longer pending")
+	errInvitePhoneMismatch   = errors.New("onboarding: applicant phone does not match staff invite")
+	errInviteInvalidRole     = errors.New("onboarding: staff invite role is not an allowed staff role")
 )
 
 type registrationStudent struct {
@@ -370,6 +375,21 @@ func (s *Service) handleVerifyRegistration(w http.ResponseWriter, r *http.Reques
 	case errors.Is(err, errClassNotFound):
 		middleware.RespondError(w, http.StatusUnprocessableEntity, "INVALID_CLASS", "The student's class does not belong to this school.")
 		return
+	case errors.Is(err, errUserSuspended):
+		middleware.RespondError(w, http.StatusConflict, "USER_SUSPENDED", "That account is suspended. Reactivate it before onboarding.")
+		return
+	case errors.Is(err, errInviteNotFound):
+		middleware.RespondError(w, http.StatusNotFound, "NOT_FOUND", "Staff invite not found.")
+		return
+	case errors.Is(err, errInviteNotPending):
+		middleware.RespondError(w, http.StatusConflict, "INVITE_NOT_PENDING", "This staff invite has already been used or revoked.")
+		return
+	case errors.Is(err, errInvitePhoneMismatch):
+		middleware.RespondError(w, http.StatusUnprocessableEntity, "INVITE_PHONE_MISMATCH", "The applicant phone does not match the staff invite.")
+		return
+	case errors.Is(err, errInviteInvalidRole):
+		middleware.RespondError(w, http.StatusUnprocessableEntity, "INVITE_ROLE_INVALID", "The staff invite role is not an allowed staff role.")
+		return
 	}
 	var validationErr *validationError
 	if errors.As(err, &validationErr) {
@@ -385,7 +405,7 @@ func (s *Service) handleVerifyRegistration(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	if req.Action == "approve" && s.charges != nil {
+	if req.Action == "approve" && result.StudentID != "" && s.charges != nil {
 		if chargeErr := s.charges.StudentChargeHook(ctx, identity.SchoolID, result.StudentID, result.GradeLevelID, result.AcademicYearID); chargeErr != nil {
 			result.BillingChargeCreated = false
 		} else {
@@ -412,6 +432,7 @@ type submissionRecord struct {
 	Payload          []byte
 	DocumentType     string
 	MatchedStudentID string
+	StaffInviteID    string
 	IsDuplicate      bool
 	Status           string
 }
@@ -430,18 +451,19 @@ func loadSubmission(ctx context.Context, tx *sql.Tx, schoolID, submissionID stri
 	var (
 		record         submissionRecord
 		matchedStudent sql.NullString
+		staffInvite    sql.NullString
 	)
 	err := tx.QueryRowContext(ctx,
 		`SELECT id::text, submission_type, applicant_phone, applicant_name,
 		        COALESCE(national_id, ''), payload, COALESCE(document_type, ''),
-		        matched_student_id::text, is_duplicate_flag, status
+		        matched_student_id::text, staff_invite_id::text, is_duplicate_flag, status
 		   FROM registration_submissions
 		  WHERE id = $1 AND school_id = $2
 		  FOR UPDATE`,
 		submissionID, schoolID).
 		Scan(&record.ID, &record.SubmissionType, &record.ApplicantPhone, &record.ApplicantName,
 			&record.NationalID, &record.Payload, &record.DocumentType,
-			&matchedStudent, &record.IsDuplicate, &record.Status)
+			&matchedStudent, &staffInvite, &record.IsDuplicate, &record.Status)
 	if errors.Is(err, sql.ErrNoRows) {
 		return submissionRecord{}, errSubmissionNotFound
 	}
@@ -450,6 +472,9 @@ func loadSubmission(ctx context.Context, tx *sql.Tx, schoolID, submissionID stri
 	}
 	if matchedStudent.Valid {
 		record.MatchedStudentID = matchedStudent.String
+	}
+	if staffInvite.Valid {
+		record.StaffInviteID = staffInvite.String
 	}
 	return record, nil
 }
@@ -462,10 +487,19 @@ func approveSubmission(ctx context.Context, tx *sql.Tx, service *Service, identi
 		}
 	}
 
-	var guardianUserID string
+	// Staff invites onboard a staff account, not a student. They must never
+	// create a student/enrolment from the payload.
+	if submission.SubmissionType == "staff" {
+		return approveStaffSubmission(ctx, tx, service, identity, submission, documentType, notes, result)
+	}
+
+	var (
+		guardianUserID string
+		guardianActive bool
+	)
 	if err := tx.QueryRowContext(ctx,
-		`SELECT id::text FROM users WHERE phone_number = $1`,
-		submission.ApplicantPhone).Scan(&guardianUserID); err != nil {
+		`SELECT id::text, is_active FROM users WHERE phone_number = $1`,
+		submission.ApplicantPhone).Scan(&guardianUserID, &guardianActive); err != nil {
 		if !errors.Is(err, sql.ErrNoRows) {
 			return "", err
 		}
@@ -479,6 +513,9 @@ func approveSubmission(ctx context.Context, tx *sql.Tx, service *Service, identi
 			submission.ApplicantPhone, submission.ApplicantName).Scan(&guardianUserID); err != nil {
 			return "", err
 		}
+	} else if !guardianActive {
+		// Never attach a suspended account to a new student.
+		return "", errUserSuspended
 	}
 
 	classID := strings.TrimSpace(payload.Student.ClassID)
@@ -604,6 +641,121 @@ func approveSubmission(ctx context.Context, tx *sql.Tx, service *Service, identi
 			ResourceType: "registration_submission",
 			ResourceID:   submission.ID,
 			Details:      map[string]any{"student_id": studentID, "document_deleted": true},
+		}); err != nil {
+			return "", err
+		}
+	}
+	return verificationRecordID, nil
+}
+
+// approveStaffSubmission completes a staff invite. It creates or reuses an
+// active user, grants the invited staff role, consumes the invite and records
+// an auditable verification. It never creates a student or enrolment.
+func approveStaffSubmission(ctx context.Context, tx *sql.Tx, service *Service, identity middleware.Identity, submission submissionRecord, documentType, notes string, result *approvedResult) (string, error) {
+	if submission.StaffInviteID == "" {
+		return "", errInviteNotFound
+	}
+
+	var (
+		role        string
+		invitePhone string
+		status      string
+	)
+	if err := tx.QueryRowContext(ctx,
+		`SELECT role, phone_number, status
+		   FROM staff_invites
+		  WHERE id = $1 AND school_id = $2
+		  FOR UPDATE`,
+		submission.StaffInviteID, identity.SchoolID).Scan(&role, &invitePhone, &status); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", errInviteNotFound
+		}
+		return "", err
+	}
+	if status != "pending" {
+		return "", errInviteNotPending
+	}
+	if !validStaffRole(role) {
+		// Re-validate at consumption: never grant a privileged or unknown
+		// role, even if the invite row predates the creation-time allowlist.
+		return "", errInviteInvalidRole
+	}
+	if submission.ApplicantPhone != invitePhone {
+		return "", errInvitePhoneMismatch
+	}
+
+	var (
+		staffUserID string
+		isActive    bool
+	)
+	if err := tx.QueryRowContext(ctx,
+		`SELECT id::text, is_active FROM users WHERE phone_number = $1`,
+		submission.ApplicantPhone).Scan(&staffUserID, &isActive); err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			return "", err
+		}
+		if err := tx.QueryRowContext(ctx,
+			`INSERT INTO users (phone_number, full_name, is_active)
+			 VALUES ($1, $2, TRUE)
+			 RETURNING id::text`,
+			submission.ApplicantPhone, submission.ApplicantName).Scan(&staffUserID); err != nil {
+			return "", err
+		}
+	} else if !isActive {
+		return "", errUserSuspended
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO memberships (school_id, user_id, role, status)
+		 VALUES ($1, $2, $3, 'active')
+		 ON CONFLICT (school_id, user_id, role) DO NOTHING`,
+		identity.SchoolID, staffUserID, role); err != nil {
+		return "", err
+	}
+
+	consumed, err := tx.ExecContext(ctx,
+		`UPDATE staff_invites SET status = 'used'
+		  WHERE id = $1 AND school_id = $2 AND status = 'pending'`,
+		submission.StaffInviteID, identity.SchoolID)
+	if err != nil {
+		return "", err
+	}
+	if affected, _ := consumed.RowsAffected(); affected == 0 {
+		return "", errInviteNotPending
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE registration_submissions
+		    SET status = 'approved', document_blob = NULL, document_deleted_at = NOW(),
+		        expires_for_purge_at = NULL
+		  WHERE id = $1 AND school_id = $2`,
+		submission.ID, identity.SchoolID); err != nil {
+		return "", err
+	}
+
+	var verificationRecordID string
+	if err := tx.QueryRowContext(ctx,
+		`INSERT INTO verification_records
+		    (school_id, submission_id, verified_user_id, student_id, verifier_user_id, document_type, notes)
+		 VALUES ($1, $2, $3, NULL, $4, $5, NULLIF($6, ''))
+		 RETURNING id::text`,
+		identity.SchoolID, submission.ID, staffUserID, identity.UserID, documentType, notes).Scan(&verificationRecordID); err != nil {
+		return "", err
+	}
+
+	*result = approvedResult{
+		Status:          "approved",
+		DocumentDeleted: true,
+	}
+
+	if service.audit != nil {
+		if err := service.audit.Log(ctx, tx, database.AuditEvent{
+			SchoolID:     identity.SchoolID,
+			UserID:       identity.UserID,
+			Action:       "registration.verified",
+			ResourceType: "registration_submission",
+			ResourceID:   submission.ID,
+			Details:      map[string]any{"submission_type": "staff", "staff_user_id": staffUserID, "role": role, "document_deleted": true},
 		}); err != nil {
 			return "", err
 		}

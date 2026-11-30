@@ -20,7 +20,7 @@ import (
 // wizard against a real database. It runs only when TEST_DATABASE_DSN is set
 // and the migrations have been applied (AC-BE-A02).
 func TestProvisionSchoolAndCompleteWizard(t *testing.T) {
-	dsn := os.Getenv("TEST_DATABASE_DSN")
+	dsn := testDatabaseDSN()
 	if dsn == "" {
 		t.Skip("set TEST_DATABASE_DSN to run the onboarding integration test")
 	}
@@ -142,4 +142,14 @@ func jsonBody(t *testing.T, value any) *bytes.Reader {
 		t.Fatalf("encode request: %v", err)
 	}
 	return bytes.NewReader(encoded)
+}
+
+// testDatabaseDSN returns the database URL for onboarding integration tests.
+// It accepts the dedicated TEST_DATABASE_DSN or the CI-provided
+// DEV05_TEST_DATABASE_URL so the DB-backed acceptance paths run in CI.
+func testDatabaseDSN() string {
+	if dsn := os.Getenv("TEST_DATABASE_DSN"); dsn != "" {
+		return dsn
+	}
+	return os.Getenv("DEV05_TEST_DATABASE_URL")
 }

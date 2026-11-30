@@ -283,6 +283,16 @@ func parseStaffWindow(rawFrom, rawTo string, now time.Time) (time.Time, time.Tim
 }
 
 func defaultStaffWindow(now time.Time) (time.Time, time.Time) {
-	day := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
-	return day.Add(8 * time.Hour), day.Add(18 * time.Hour)
+	// Schools operate on East Africa Time (UTC+3, no DST). Build the default
+	// 08:00-18:00 window in EAT, then store it as UTC. If today's window has
+	// already closed, roll to tomorrow so the QR is never born expired.
+	eat := time.FixedZone("EAT", 3*60*60)
+	local := now.In(eat)
+	start := time.Date(local.Year(), local.Month(), local.Day(), 8, 0, 0, 0, eat)
+	end := start.Add(10 * time.Hour)
+	if !now.Before(end) {
+		start = start.Add(24 * time.Hour)
+		end = end.Add(24 * time.Hour)
+	}
+	return start.UTC(), end.UTC()
 }

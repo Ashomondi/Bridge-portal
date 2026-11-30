@@ -92,6 +92,7 @@ func (s *Service) handleRevokeParentQR(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
+	var alreadyRevoked bool
 	err := database.WithTenantTx(ctx, s.db, identity.SchoolID, func(tx *sql.Tx) error {
 		var revokedID string
 		err := tx.QueryRowContext(ctx,
@@ -110,6 +111,10 @@ func (s *Service) handleRevokeParentQR(w http.ResponseWriter, r *http.Request) {
 			if !exists {
 				return errParentQRNotFound
 			}
+			// Already revoked: make the call idempotent. Do not re-invalidate
+			// badges or write another audit row.
+			alreadyRevoked = true
+			return nil
 		} else if err != nil {
 			return err
 		}
@@ -150,5 +155,8 @@ func (s *Service) handleRevokeParentQR(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	middleware.RespondJSON(w, http.StatusOK, map[string]any{"revoked": true})
+	middleware.RespondJSON(w, http.StatusOK, map[string]any{
+		"revoked":         true,
+		"already_revoked": alreadyRevoked,
+	})
 }
