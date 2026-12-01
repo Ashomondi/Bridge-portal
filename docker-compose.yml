@@ -53,7 +53,13 @@ services:
       - REDIS_HOST=redis
       - REDIS_PORT=6379
       - JWT_SECRET=${JWT_SECRET:-dev_secret_key_needs_replacement_32_chars_min}
-      - INTERNAL_SERVICE_TOKEN=${INTERNAL_SERVICE_TOKEN:-dev_internal_secret_token}
+      - OTP_HMAC_SECRET=${OTP_HMAC_SECRET:-dev_otp_hmac_secret_needs_replacement_32_chars}
+      - INTERNAL_SERVICE_TOKEN=${INTERNAL_SERVICE_TOKEN:-dev_internal_service_token_32_chars_minimum}
+      - AI_SERVICE_TOKEN=${AI_SERVICE_TOKEN:-dev_outbound_ai_service_token_32_chars_min}
+      - CONTEXT_SIGNING_KEY=${CONTEXT_SIGNING_KEY:-dev_context_hmac_signing_key_32_chars_min}
+      - AI_SERVICE_BASE_URL=${AI_SERVICE_BASE_URL:-http://ai_service:8000/api/v1/ai}
+      - AI_SERVICE_ALLOW_INSECURE_HTTP=${AI_SERVICE_ALLOW_INSECURE_HTTP:-true}
+      - PORTAL_BASE_URL=${PORTAL_BASE_URL:-http://localhost:3000}
       - BACKEND_PORT=8080
     ports:
       - "8080:8080"
@@ -108,7 +114,9 @@ services:
     environment:
       - AI_SERVICE_PORT=8000
       - GO_BACKEND_INTERNAL_URL=http://backend:8080/api/v1/internal
-      - AI_SERVICE_SECRET_TOKEN=${INTERNAL_SERVICE_TOKEN:-dev_internal_secret_token}
+      - INTERNAL_SERVICE_TOKEN=${INTERNAL_SERVICE_TOKEN:-dev_internal_service_token_32_chars_minimum}
+      - AI_SERVICE_SECRET_TOKEN=${AI_SERVICE_TOKEN:-dev_outbound_ai_service_token_32_chars_min}
+      - CONTEXT_SIGNING_KEY=${CONTEXT_SIGNING_KEY:-dev_context_hmac_signing_key_32_chars_min}
       - MISTRAL_API_URL=${MISTRAL_API_URL:-http://host.docker.internal:11434/v1}
       - MISTRAL_MODEL_NAME=${MISTRAL_MODEL_NAME:-mistral-7b-instruct}
     ports:

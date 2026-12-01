@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log"
@@ -14,11 +15,18 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Ashomondi/ikonex-academy/backend/internal/academics"
 	"github.com/Ashomondi/ikonex-academy/backend/internal/auth"
+	"github.com/Ashomondi/ikonex-academy/backend/internal/billing"
 	"github.com/Ashomondi/ikonex-academy/backend/internal/config"
 	"github.com/Ashomondi/ikonex-academy/backend/internal/consent"
 	"github.com/Ashomondi/ikonex-academy/backend/internal/database"
+	"github.com/Ashomondi/ikonex-academy/backend/internal/internalapi"
+	"github.com/Ashomondi/ikonex-academy/backend/internal/internalapi/contracts"
 	"github.com/Ashomondi/ikonex-academy/backend/internal/middleware"
+	"github.com/Ashomondi/ikonex-academy/backend/internal/notifications"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func main() {
@@ -40,28 +48,16 @@ func run(logger *log.Logger) error {
 	}
 	defer db.Close()
 
-	tokens := auth.NewTokenManager(cfg.JWT.Secret, cfg.JWT.Expiry)
-	audit := database.NewAuditLogger(db.DB)
-	allowDevelopmentSMS := cfg.Environment == "development" || cfg.Environment == "test"
-
-	trustedProxies, err := parseCIDRs(cfg.TrustedProxyCIDRs)
+	pgxPool, err := openPGXPool(context.Background(), cfg.DB.DSN(), cfg.DB.MaxOpenConns)
 	if err != nil {
-		return fmt.Errorf("main: trusted proxy CIDRs: %w", err)
+		return err
 	}
+	defer pgxPool.Close()
 
-	authService := auth.NewService(db.DB, tokens, devSMSDispatcher{logger: logger, enabled: allowDevelopmentSMS}, audit, cfg.TrustProxyHeaders, trustedProxies, []byte(cfg.OTPHMACSecret))
-	consentService := consent.NewService(db.DB, audit)
-	authMiddleware := middleware.NewAuthMiddleware(db.DB, tokens)
-
-	mux := http.NewServeMux()
-	authService.RegisterRoutes(mux)
-
-	consentWrap := func(next http.Handler) http.Handler {
-		handler := authMiddleware.RequirePermission(middleware.PermConsentsManage)(next)
-		handler = authMiddleware.RequireTenant(handler)
-		return authMiddleware.RequireAuth(handler)
+	mux, err := buildRouter(cfg, db.DB, newPGXTenantDB(pgxPool), logger)
+	if err != nil {
+		return err
 	}
-	consentService.RegisterRoutes(mux, consentWrap)
 
 	server := &http.Server{
 		Addr:              net.JoinHostPort(cfg.Server.Host, cfg.Server.Port),
@@ -95,6 +91,142 @@ func run(logger *log.Logger) error {
 		return fmt.Errorf("server shutdown: %w", err)
 	}
 	return nil
+}
+
+func openPGXPool(ctx context.Context, dsn string, maxOpen int) (*pgxpool.Pool, error) {
+	poolCfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("main: parse pgxpool config: %w", err)
+	}
+	if maxOpen > 0 {
+		poolCfg.MaxConns = int32(maxOpen)
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
+	if err != nil {
+		return nil, fmt.Errorf("main: open pgxpool: %w", err)
+	}
+	pingCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := pool.Ping(pingCtx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("main: ping pgxpool: %w", err)
+	}
+	return pool, nil
+}
+
+func newPGXTenantDB(pool *pgxpool.Pool) contracts.TenantDB {
+	return contracts.TenantTxFunc(func(ctx context.Context, schoolID string, fn func(pgx.Tx) error) error {
+		if pool == nil {
+			return errors.New("database: nil pgx pool")
+		}
+		if !contracts.ValidID(schoolID) {
+			return database.ErrMissingSchoolID
+		}
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback(ctx)
+		if _, err := tx.Exec(ctx, `SELECT set_config('app.school_id', $1, true)`, schoolID); err != nil {
+			return err
+		}
+		if err := fn(tx); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
+	})
+}
+
+func buildRouter(cfg *config.Config, sqlDB *sql.DB, pgxTenantDB contracts.TenantDB, logger *log.Logger) (*http.ServeMux, error) {
+	if cfg == nil {
+		return nil, errors.New("main: config is required")
+	}
+	if sqlDB == nil {
+		return nil, errors.New("main: sql DB is required")
+	}
+	if pgxTenantDB == nil {
+		return nil, errors.New("main: tenant pgx DB is required")
+	}
+
+	tokens := auth.NewTokenManager(cfg.JWT.Secret, cfg.JWT.Expiry)
+	audit := database.NewAuditLogger(sqlDB)
+	allowDevelopmentSMS := cfg.Environment == "development" || cfg.Environment == "test"
+
+	trustedProxies, err := parseCIDRs(cfg.TrustedProxyCIDRs)
+	if err != nil {
+		return nil, fmt.Errorf("main: trusted proxy CIDRs: %w", err)
+	}
+
+	authService := auth.NewService(sqlDB, tokens, devSMSDispatcher{logger: logger, enabled: allowDevelopmentSMS}, audit, cfg.TrustProxyHeaders, trustedProxies, []byte(cfg.OTPHMACSecret))
+	consentService := consent.NewService(sqlDB, audit)
+	authMiddleware := middleware.NewAuthMiddleware(sqlDB, tokens)
+
+	notificationsService := &notifications.Service{DB: pgxTenantDB}
+	academicsStore := academics.NewSQLStore(sqlDB)
+	academicsService := academics.NewService(academics.Deps{
+		Store:    academicsStore,
+		Notifier: notificationsService,
+	})
+	academicsAdapter, err := internalapi.NewAcademicsAdapter(academicsService, academicsStore)
+	if err != nil {
+		return nil, fmt.Errorf("main: academics adapter: %w", err)
+	}
+	billingService := &billing.Service{
+		DB:       pgxTenantDB,
+		Audit:    billing.NewPostgresAuditLogger(),
+		Notifier: notificationsService,
+		Daraja: &billing.HTTPDarajaClient{
+			ConsumerKey:    strings.TrimSpace(os.Getenv("DARAJA_CONSUMER_KEY")),
+			ConsumerSecret: strings.TrimSpace(os.Getenv("DARAJA_CONSUMER_SECRET")),
+			CallbackURL:    strings.TrimSpace(os.Getenv("DARAJA_CALLBACK_URL")),
+		},
+	}
+
+	internalService := &internalapi.Service{
+		DB:                       pgxTenantDB,
+		Billing:                  billingService,
+		Academics:                academicsAdapter,
+		InternalServiceToken:     cfg.InternalServiceToken,
+		AIServiceToken:           cfg.AIServiceToken,
+		ContextSigningKey:        cfg.ContextSigningKey,
+		Environment:              cfg.Environment,
+		AIServiceBaseURL:         cfg.AIServiceBaseURL,
+		PortalBaseURL:            cfg.PortalBaseURL,
+		AllowInsecureAITransport: cfg.AllowInsecureAITransport,
+	}
+	if err := internalService.Validate(); err != nil {
+		return nil, fmt.Errorf("main: internalapi gateway: %w", err)
+	}
+
+	mux := http.NewServeMux()
+	authService.RegisterRoutes(mux)
+
+	consentWrap := func(next http.Handler) http.Handler {
+		handler := authMiddleware.RequirePermission(middleware.PermConsentsManage)(next)
+		handler = authMiddleware.RequireTenant(handler)
+		return authMiddleware.RequireAuth(handler)
+	}
+	consentService.RegisterRoutes(mux, consentWrap)
+
+	chatWrap := func(next http.Handler) http.Handler {
+		handler := authMiddleware.RequireTenant(next)
+		return authMiddleware.RequireAuth(handler)
+	}
+	identityFromMiddleware := func(r *http.Request) (contracts.Principal, error) {
+		id, ok := middleware.IdentityFromContext(r.Context())
+		if !ok {
+			return contracts.Principal{}, contracts.Fail(http.StatusUnauthorized, "UNAUTHENTICATED", "Authentication is required.")
+		}
+		return contracts.Principal{
+			UserID:       id.UserID,
+			SchoolID:     id.SchoolID,
+			MembershipID: id.MembershipID,
+			Role:         id.Role,
+		}, nil
+	}
+	internalapi.RegisterRoutesWithMiddleware(mux, internalService, identityFromMiddleware, chatWrap)
+
+	return mux, nil
 }
 
 // devSMSDispatcher logs transactional SMS in development so OTP login can be

@@ -143,6 +143,7 @@ func TestInternalAPIEndpointsAuthOwnershipMarksGuardAndChatProxy(t *testing.T) {
 	parentBMembID := "91010000-0000-4000-8000-000000000082"
 	sessionAID := "91010000-0000-4000-8000-000000000083"
 	sessionBID := "91010000-0000-4000-8000-000000000084"
+	inAppSessionAID := "91010000-0000-4000-8000-000000000086"
 	student2ID := "91010000-0000-4000-8000-000000000085"
 	now := time.Date(2026, 5, 11, 10, 0, 0, 0, time.UTC)
 
@@ -157,6 +158,7 @@ func TestInternalAPIEndpointsAuthOwnershipMarksGuardAndChatProxy(t *testing.T) {
 
 	const delegatedTokenA = "delegated-wa-session-token-a"
 	const delegatedTokenB = "delegated-wa-session-token-b"
+	const delegatedInAppTokenA = "delegated-inapp-session-token-a"
 	err := db.WithTenantTx(ctx, schoolA.ID, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO memberships (id, school_id, user_id, role, status)
@@ -209,9 +211,11 @@ func TestInternalAPIEndpointsAuthOwnershipMarksGuardAndChatProxy(t *testing.T) {
 				id, school_id, channel, sender_wa_number, state, student_id, guardian_user_id, access_token_hash, verified_at, expires_at
 			) VALUES
 				($1, $2, 'whatsapp', '+254711000111', 'VERIFIED', $3, $4, $5, $6, $7),
-				($8, $2, 'whatsapp', '+254799111222', 'VERIFIED', $9, $10, $11, $6, $7)`,
+				($8, $2, 'whatsapp', '+254799111222', 'VERIFIED', $9, $10, $11, $6, $7),
+				($12, $2, 'in_app', NULL, 'VERIFIED', $3, $4, $13, $6, $7)`,
 			sessionAID, schoolA.ID, schoolA.StudentID, schoolA.UserID, internalapi.HashDelegatedToken(delegatedTokenA), now, now.Add(6*time.Hour),
 			sessionBID, student2ID, parentBUserID, internalapi.HashDelegatedToken(delegatedTokenB),
+			inAppSessionAID, internalapi.HashDelegatedToken(delegatedInAppTokenA),
 		); err != nil {
 			return err
 		}
@@ -293,16 +297,18 @@ func TestInternalAPIEndpointsAuthOwnershipMarksGuardAndChatProxy(t *testing.T) {
 	const aiToken = "dev05-outgoing-ai-token-secret"
 	const signingKey = "dev05-hmac-context-signing-key"
 	svc := &internalapi.Service{
-		DB:                   tenantDB,
-		Billing:              billingSvc,
-		Academics:            academicsStub,
-		InternalServiceToken: serviceToken,
-		AIServiceToken:       aiToken,
-		ContextSigningKey:    signingKey,
-		AIServiceBaseURL:     aiServer.URL + "/api/v1/ai",
-		PortalBaseURL:        "https://portal.ikonex.test",
-		HTTPClient:           aiServer.Client(),
-		Now:                  func() time.Time { return now },
+		DB:                       tenantDB,
+		Billing:                  billingSvc,
+		Academics:                academicsStub,
+		InternalServiceToken:     serviceToken,
+		AIServiceToken:           aiToken,
+		ContextSigningKey:        signingKey,
+		Environment:              "test",
+		AIServiceBaseURL:         aiServer.URL + "/api/v1/ai",
+		PortalBaseURL:            "https://portal.ikonex.test",
+		AllowInsecureAITransport: true,
+		HTTPClient:               aiServer.Client(),
+		Now:                      func() time.Time { return now },
 	}
 
 	var activePrincipal contracts.Principal
@@ -316,13 +322,17 @@ func TestInternalAPIEndpointsAuthOwnershipMarksGuardAndChatProxy(t *testing.T) {
 
 	makeSignedHeader := func(channel string) string {
 		t.Helper()
+		sid := sessionAID
+		if channel == "in_app" {
+			sid = inAppSessionAID
+		}
 		uctx := internalapi.UserContext{
 			UserID:       schoolA.UserID,
 			SchoolID:     schoolA.ID,
 			MembershipID: schoolA.MembershipID,
 			Role:         "parent",
 			Channel:      channel,
-			SessionID:    sessionAID,
+			SessionID:    sid,
 			Exp:          now.Add(5 * time.Minute).Unix(),
 		}
 		signed, err := internalapi.SignUserContext(uctx, signingKey)
@@ -332,7 +342,7 @@ func TestInternalAPIEndpointsAuthOwnershipMarksGuardAndChatProxy(t *testing.T) {
 		return signed
 	}
 
-	doInternal := func(method, path, token, userCtx string, body []byte) *httptest.ResponseRecorder {
+	doInternalWithSession := func(method, path, token, userCtx, delegated string, body []byte) *httptest.ResponseRecorder {
 		t.Helper()
 		req := httptest.NewRequest(method, path, bytes.NewReader(body))
 		if len(body) > 0 {
@@ -343,11 +353,15 @@ func TestInternalAPIEndpointsAuthOwnershipMarksGuardAndChatProxy(t *testing.T) {
 		}
 		if userCtx != "" {
 			req.Header.Set(internalapi.HeaderUserContext, userCtx)
-			req.Header.Set(internalapi.HeaderDelegatedSession, delegatedTokenA)
+			req.Header.Set(internalapi.HeaderDelegatedSession, delegated)
 		}
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, req)
 		return rec
+	}
+
+	doInternal := func(method, path, token, userCtx string, body []byte) *httptest.ResponseRecorder {
+		return doInternalWithSession(method, path, token, userCtx, delegatedTokenA, body)
 	}
 
 	// 1. Missing/invalid service token, bad signature, or missing X-Delegated-Session -> 401
@@ -417,7 +431,7 @@ func TestInternalAPIEndpointsAuthOwnershipMarksGuardAndChatProxy(t *testing.T) {
 		t.Fatalf("expected WhatsApp marks guard to suppress subjects and return portal URL, got %s", recMarksWA.Body.String())
 	}
 
-	recMarksInApp := doInternal(http.MethodGet, "/api/v1/internal/students/"+schoolA.StudentID+"/marks-summary", serviceToken, makeSignedHeader("in_app"), nil)
+	recMarksInApp := doInternalWithSession(http.MethodGet, "/api/v1/internal/students/"+schoolA.StudentID+"/marks-summary", serviceToken, makeSignedHeader("in_app"), delegatedInAppTokenA, nil)
 	if recMarksInApp.Code != http.StatusOK || !strings.Contains(recMarksInApp.Body.String(), "Mathematics") {
 		t.Fatalf("in_app marks-summary status = %d, body = %s", recMarksInApp.Code, recMarksInApp.Body.String())
 	}
@@ -480,15 +494,44 @@ func TestInternalAPIEndpointsAuthOwnershipMarksGuardAndChatProxy(t *testing.T) {
 	if recAudit.Code != http.StatusCreated {
 		t.Fatalf("ai audit-log status = %d, body = %s", recAudit.Code, recAudit.Body.String())
 	}
+	var auditResp struct {
+		Data struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(recAudit.Body.Bytes(), &auditResp); err != nil || auditResp.Data.ID == "" {
+		t.Fatalf("parse audit response: %v (%s)", err, recAudit.Body.String())
+	}
 	var storedMeta string
 	err = db.WithTenantTx(ctx, schoolA.ID, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `SELECT metadata::text FROM ai_action_logs WHERE school_id = $1 LIMIT 1`, schoolA.ID).Scan(&storedMeta)
+		return tx.QueryRow(ctx, `SELECT metadata::text FROM ai_action_logs WHERE school_id = $1 AND id = $2`, schoolA.ID, auditResp.Data.ID).Scan(&storedMeta)
 	})
 	if err != nil {
 		t.Fatalf("query ai_action_logs: %v", err)
 	}
 	if strings.Contains(storedMeta, "should-be-stripped") || strings.Contains(storedMeta, "123456") || !strings.Contains(storedMeta, "latency_ms") {
 		t.Fatalf("expected sensitive keys stripped from ai_action_logs metadata, got %s", storedMeta)
+	}
+
+	// Verify mandatory gateway audit entries were persisted for internal reads and STK push
+	var mandatoryAuditCount int
+	err = db.WithTenantTx(ctx, schoolA.ID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			SELECT COUNT(*)
+			FROM ai_action_logs
+			WHERE school_id = $1
+			  AND action_taken IN (
+				'read_school_profile',
+				'read_parent_children',
+				'read_fee_balance',
+				'read_attendance_summary',
+				'read_marks_summary',
+				'stk_push_attempted',
+				'stk_push_accepted'
+			  )`, schoolA.ID).Scan(&mandatoryAuditCount)
+	})
+	if err != nil || mandatoryAuditCount < 7 {
+		t.Fatalf("expected >= 7 mandatory gateway audit rows, got %d (err=%v)", mandatoryAuditCount, err)
 	}
 
 	// 9. POST /api/v1/chat/message -> authenticates in-app parent, signs X-User-Context, and forwards to AI service
@@ -528,11 +571,12 @@ func TestInternalAPIEndpointsAuthOwnershipMarksGuardAndChatProxy(t *testing.T) {
 
 func TestCredentialSeparationAndProductionHTTPS(t *testing.T) {
 	now := time.Date(2026, 5, 12, 10, 0, 0, 0, time.UTC)
-	var capturedAIToken, capturedAICtxHeader string
+	var capturedAIToken, capturedAICtxHeader, capturedInternalHeader string
 
 	aiServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		capturedAIToken = internalapi.ExtractServiceToken(r)
 		capturedAICtxHeader = r.Header.Get(internalapi.HeaderUserContext)
+		capturedInternalHeader = r.Header.Get(internalapi.HeaderInternalServiceToken)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"reply":"Secure AI response"}`))
 	}))
@@ -555,6 +599,7 @@ func TestCredentialSeparationAndProductionHTTPS(t *testing.T) {
 		MembershipID: "33333333-3333-4333-8333-333333333333",
 		Role:         "parent",
 		Channel:      "in_app",
+		SessionID:    "44444444-4444-4444-8444-444444444444",
 	}
 
 	// 1. In production, HTTP scheme must be rejected with INSECURE_AI_TRANSPORT
@@ -564,6 +609,7 @@ func TestCredentialSeparationAndProductionHTTPS(t *testing.T) {
 		MembershipID: input.MembershipID,
 		Role:         input.Role,
 		Channel:      input.Channel,
+		SessionID:    input.SessionID,
 		Message:      "Hello?",
 	})
 	var apiErr *contracts.APIError
@@ -581,6 +627,7 @@ func TestCredentialSeparationAndProductionHTTPS(t *testing.T) {
 		MembershipID: input.MembershipID,
 		Role:         input.Role,
 		Channel:      input.Channel,
+		SessionID:    input.SessionID,
 		Message:      "Hello?",
 	})
 	if err != nil {
@@ -590,9 +637,12 @@ func TestCredentialSeparationAndProductionHTTPS(t *testing.T) {
 		t.Fatalf("unexpected reply: %q", reply)
 	}
 
-	// 3. Verify outbound auth token uses AIServiceToken (separated from InternalServiceToken)
+	// 3. Verify outbound auth token uses AIServiceToken via Authorization Bearer only (not X-Internal-Service-Token)
 	if capturedAIToken != "outgoing-ai-service-token" {
 		t.Fatalf("captured token = %q, want 'outgoing-ai-service-token'", capturedAIToken)
+	}
+	if capturedInternalHeader != "" {
+		t.Fatalf("expected X-Internal-Service-Token header to be omitted on outbound AI request, got %q", capturedInternalHeader)
 	}
 
 	// 4. Verify context was signed by ContextSigningKey, NOT InternalServiceToken or AIServiceToken
@@ -768,5 +818,203 @@ func TestDeepRecursiveMetadataSanitization(t *testing.T) {
 		if strings.Contains(storedMeta, sensitiveVal) {
 			t.Errorf("expected stored metadata to strip sensitive value %q, found in: %s", sensitiveVal, storedMeta)
 		}
+	}
+}
+
+func TestInternalAPISecurityHardeningIntegration(t *testing.T) {
+	db := testenv.New(t, true)
+	schoolA := db.SeedSchool(t, "01")
+	schoolB := db.SeedSchool(t, "02")
+	ctx := context.Background()
+	now := time.Date(2026, 5, 13, 10, 0, 0, 0, time.UTC)
+
+	aiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"reply":"OK"}`))
+	}))
+	defer aiServer.Close()
+
+	tenantDB := contracts.TenantTxFunc(db.WithTenantTx)
+	billingSvc := &billing.Service{
+		DB:        tenantDB,
+		SystemDB:  db.WithTenantTx,
+		Audit:     billing.NewPostgresAuditLogger(),
+		Notifier:  &notifications.Service{DB: tenantDB},
+		Daraja:    &stubDaraja{},
+		PollQueue: stubPollQueue{},
+		Now:       func() time.Time { return now },
+	}
+	svc := &internalapi.Service{
+		DB:                       tenantDB,
+		Billing:                  billingSvc,
+		Academics:                &stubAcademics{},
+		InternalServiceToken:     strings.Repeat("i", 32),
+		AIServiceToken:           strings.Repeat("a", 32),
+		ContextSigningKey:        strings.Repeat("c", 32),
+		Environment:              "test",
+		AIServiceBaseURL:         aiServer.URL + "/api/v1/ai",
+		PortalBaseURL:            "https://portal.ikonex.test",
+		AllowInsecureAITransport: true,
+		HTTPClient:               aiServer.Client(),
+		Now:                      func() time.Time { return now },
+	}
+
+	parentA := contracts.Principal{
+		UserID:       schoolA.UserID,
+		SchoolID:     schoolA.ID,
+		MembershipID: schoolA.MembershipID,
+		Role:         "parent",
+	}
+	expiredSessID := "92010000-0000-4000-8000-000000000001"
+	activeSessID := "92010000-0000-4000-8000-000000000002"
+	otherUserID := "92010000-0000-4000-8000-000000000003"
+	otherUserSessID := "92010000-0000-4000-8000-000000000004"
+	schoolBSessID := "92010000-0000-4000-8000-000000000005"
+	inactiveStudentID := "92010000-0000-4000-8000-000000000006"
+
+	if _, err := db.Admin.Exec(ctx, `INSERT INTO users (id, phone_number, full_name, is_active) VALUES ($1, '+254788000111', 'Other Parent', TRUE)`, otherUserID); err != nil {
+		t.Fatalf("insert other user: %v", err)
+	}
+	if err := db.WithTenantTx(ctx, schoolA.ID, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO students (id, school_id, admission_number, full_name, dob, gender, current_class_id, status)
+			VALUES ($1, $2, 'INACT-001', 'Inactive Student', '2012-01-01', 'female', $3, 'withdrawn')`,
+			inactiveStudentID, schoolA.ID, schoolA.ClassID,
+		); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO student_guardians (school_id, student_id, user_id, relationship, is_fee_payer)
+			VALUES ($1, $2, $3, 'father', TRUE)`,
+			schoolA.ID, inactiveStudentID, schoolA.UserID,
+		); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `
+			INSERT INTO chat_sessions (id, school_id, channel, state, guardian_user_id, access_token_hash, verified_at, expires_at)
+			VALUES
+				($1, $2, 'in_app', 'VERIFIED', $3, $4, $5, $6),
+				($7, $2, 'in_app', 'VERIFIED', $3, $8, $9, $10),
+				($11, $2, 'in_app', 'VERIFIED', $12, $13, $9, $10)`,
+			expiredSessID, schoolA.ID, schoolA.UserID, internalapi.HashDelegatedToken("tok-exp"), now.Add(-2*time.Hour), now.Add(-1*time.Hour),
+			activeSessID, internalapi.HashDelegatedToken("tok-act"), now, now.Add(1*time.Hour),
+			otherUserSessID, otherUserID, internalapi.HashDelegatedToken("tok-other"),
+		)
+		return err
+	}); err != nil {
+		t.Fatalf("seed school A hardening fixtures: %v", err)
+	}
+	if err := db.WithTenantTx(ctx, schoolB.ID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			INSERT INTO chat_sessions (id, school_id, channel, state, guardian_user_id, access_token_hash, verified_at, expires_at)
+			VALUES ($1, $2, 'in_app', 'VERIFIED', $3, $4, $5, $6)`,
+			schoolBSessID, schoolB.ID, schoolB.UserID, internalapi.HashDelegatedToken("tok-b"), now, now.Add(1*time.Hour),
+		)
+		return err
+	}); err != nil {
+		t.Fatalf("seed school B session: %v", err)
+	}
+
+	uctxActive := internalapi.UserContext{
+		UserID:       schoolA.UserID,
+		SchoolID:     schoolA.ID,
+		MembershipID: schoolA.MembershipID,
+		Role:         "parent",
+		Channel:      "in_app",
+		SessionID:    activeSessID,
+		Exp:          now.Add(1 * time.Hour).Unix(),
+	}
+
+	// 1. Nil metadata persists as {} (not JSON null) and satisfies CHECK (jsonb_typeof(metadata) = 'object')
+	nilLogID, err := svc.RecordAIAuditLog(ctx, uctxActive, parentA, internalapi.AIAuditLogInput{
+		Feature:       strings.Repeat("f", 50), // exact 50-char boundary
+		Intent:        strings.Repeat("i", 50), // exact 50-char boundary
+		EndpointsRead: []string{"/api/v1/internal/school-profile?token=secret123"},
+		ActionTaken:   "ok pin=1234",
+		Metadata:      nil,
+	})
+	if err != nil {
+		t.Fatalf("RecordAIAuditLog with nil metadata & 50-char labels: %v", err)
+	}
+	var storedMeta, storedEndpoints, storedAction string
+	if err := db.WithTenantTx(ctx, schoolA.ID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT metadata::text, endpoints_read::text, action_taken FROM ai_action_logs WHERE id = $1`, nilLogID).Scan(&storedMeta, &storedEndpoints, &storedAction)
+	}); err != nil {
+		t.Fatalf("query nil metadata log: %v", err)
+	}
+	if storedMeta != "{}" {
+		t.Fatalf("expected nil metadata to persist as {}, got %s", storedMeta)
+	}
+	if strings.Contains(storedEndpoints, "secret123") || strings.Contains(storedAction, "1234") {
+		t.Fatalf("expected secrets scrubbed from endpoints/action, got endpoints=%s action=%s", storedEndpoints, storedAction)
+	}
+
+	// 2. 51-char feature or intent must be rejected with 422
+	var apiErr *contracts.APIError
+	if _, err := svc.RecordAIAuditLog(ctx, uctxActive, parentA, internalapi.AIAuditLogInput{
+		Feature: strings.Repeat("f", 51),
+	}); !errors.As(err, &apiErr) || apiErr.Status != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 for 51-char feature, got %v", err)
+	}
+	if _, err := svc.RecordAIAuditLog(ctx, uctxActive, parentA, internalapi.AIAuditLogInput{
+		Feature: "ok",
+		Intent:  strings.Repeat("i", 51),
+	}); !errors.As(err, &apiErr) || apiErr.Status != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 for 51-char intent, got %v", err)
+	}
+
+	// 3. Audit log referencing another user's session must be rejected with 403
+	if _, err := svc.RecordAIAuditLog(ctx, uctxActive, parentA, internalapi.AIAuditLogInput{
+		SessionID: otherUserSessID,
+		Feature:   "parent_chat",
+	}); !errors.As(err, &apiErr) || apiErr.Status != http.StatusForbidden {
+		t.Fatalf("expected 403 for mismatched/other user session_id in audit log, got %v", err)
+	}
+
+	// 4. Inactive student must be omitted from children and rejected with 404 on student endpoints
+	children, err := svc.GetParentChildren(ctx, uctxActive, parentA, schoolA.UserID)
+	if err != nil {
+		t.Fatalf("GetParentChildren: %v", err)
+	}
+	for _, c := range children {
+		if c.StudentID == inactiveStudentID {
+			t.Fatalf("inactive student %s must not be exposed in parent children", inactiveStudentID)
+		}
+	}
+	if _, err := svc.GetInternalStudentFeeBalance(ctx, uctxActive, parentA, inactiveStudentID); !errors.As(err, &apiErr) || apiErr.Status != http.StatusNotFound {
+		t.Fatalf("expected 404 for inactive student fee-balance, got %v", err)
+	}
+	if _, err := svc.GetInternalAttendanceSummary(ctx, uctxActive, parentA, inactiveStudentID); !errors.As(err, &apiErr) || apiErr.Status != http.StatusNotFound {
+		t.Fatalf("expected 404 for inactive student attendance, got %v", err)
+	}
+	if _, err := svc.GetInternalMarksSummary(ctx, uctxActive, parentA, inactiveStudentID); !errors.As(err, &apiErr) || apiErr.Status != http.StatusNotFound {
+		t.Fatalf("expected 404 for inactive student marks, got %v", err)
+	}
+
+	// 5. Non-fee-payer guardian (is_fee_payer=FALSE) must be rejected with 403 on fee-balance
+	if _, err := db.Admin.Exec(ctx, `UPDATE student_guardians SET is_fee_payer = FALSE WHERE school_id = $1 AND student_id = $2 AND user_id = $3`, schoolA.ID, schoolA.StudentID, schoolA.UserID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.GetInternalStudentFeeBalance(ctx, uctxActive, parentA, schoolA.StudentID); !errors.As(err, &apiErr) || apiErr.Status != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-fee-payer guardian fee-balance, got %v", err)
+	}
+	if _, err := db.Admin.Exec(ctx, `UPDATE student_guardians SET is_fee_payer = TRUE WHERE school_id = $1 AND student_id = $2 AND user_id = $3`, schoolA.ID, schoolA.StudentID, schoolA.UserID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 6. In-app chat proxy session ownership, expiry, and role checks
+	if _, err := svc.HandleChatProxy(ctx, parentA, internalapi.ChatMessageInput{SessionID: expiredSessID, Message: "hi"}); !errors.As(err, &apiErr) || apiErr.Status != http.StatusUnauthorized || apiErr.Code != "SESSION_EXPIRED" {
+		t.Fatalf("expected 401 SESSION_EXPIRED for expired in-app session, got %v", err)
+	}
+	if _, err := svc.HandleChatProxy(ctx, parentA, internalapi.ChatMessageInput{SessionID: otherUserSessID, Message: "hi"}); !errors.As(err, &apiErr) || apiErr.Status != http.StatusNotFound {
+		t.Fatalf("expected 404 SESSION_NOT_FOUND for another user's session, got %v", err)
+	}
+	if _, err := svc.HandleChatProxy(ctx, parentA, internalapi.ChatMessageInput{SessionID: schoolBSessID, Message: "hi"}); !errors.As(err, &apiErr) || apiErr.Status != http.StatusNotFound {
+		t.Fatalf("expected 404 SESSION_NOT_FOUND for another school's session, got %v", err)
+	}
+	nonParent := parentA
+	nonParent.Role = "teacher"
+	if _, err := svc.HandleChatProxy(ctx, nonParent, internalapi.ChatMessageInput{Message: "hi"}); !errors.As(err, &apiErr) || apiErr.Status != http.StatusForbidden {
+		t.Fatalf("expected 403 FORBIDDEN for non-parent role, got %v", err)
 	}
 }

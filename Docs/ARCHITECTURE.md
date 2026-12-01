@@ -638,3 +638,10 @@ Asynq consumes three priority-weighted queues from Redis (`REDIS_URL`, or
   and `STKRecovery` inside `cmd/worker`. API-server producer wiring (`cmd/server`
   injecting `jobs.Client` into `auth`, `onboarding`, `whatsapp`, and `billing`
   HTTP handlers) remains follow-up application composition work.
+
+## Internal AI Gateway & Chat Proxy (`backend/internal/internalapi`)
+
+- **Server wiring (`backend/cmd/server/main.go`):** `buildRouter` opens a tenant-scoped `pgxpool` adapter (`SET LOCAL app.school_id`) alongside the SQL pool, constructs `notifications.Service`, `academics.Service` + `internalapi.AcademicsAdapter`, `billing.Service`, and `internalapi.Service`, validates all mandatory dependencies and credentials via `internalService.Validate()` (failing startup on misconfiguration), and registers all 8 routes via `internalapi.RegisterRoutesWithMiddleware`.
+- **Middleware & identity boundary:** `POST /api/v1/chat/message` is wrapped in `authMiddleware.RequireAuth` + `authMiddleware.RequireTenant` and resolves `contracts.Principal` from `middleware.IdentityFromContext`. `/api/v1/internal/*` routes authenticate via `AuthenticateInternalRequest` (constant-time `INTERNAL_SERVICE_TOKEN` + HMAC `X-User-Context` signed with `CONTEXT_SIGNING_KEY` + `X-Delegated-Session` hash verified against `chat_sessions` + active `memberships` role match).
+- **Academics adapter (`academics_adapter.go`):** Bridges `internalapi.AcademicsReader` to `academics.Service` (attendance) and `academics.Store` (marks), using canonical `TermForDate` term selection and reading published `result_snapshots` gated by `result_releases` (`released` / `reopened` / `rereleased`), returning explicit `release_status` (`released`, `unreleased`, `unknown`) without ever leaking raw draft marks.
+- **Billing & audit integration:** Internal fee-balance and STK endpoints delegate directly to `billing.Service` (`GetStudentFeeBalanceTx`, `InitiateSTKPush` with `source = "chat"`) while enforcing mandatory fail-closed `ai_action_logs` persistence across every gateway read, payment lifecycle transition, and chat exchange.
