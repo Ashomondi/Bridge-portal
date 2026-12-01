@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -54,17 +55,25 @@ type SubjectMarkSummary struct {
 }
 
 type MarksSummary struct {
-	StudentID string               `json:"student_id"`
-	TermID    string               `json:"term_id,omitempty"`
-	Released  bool                 `json:"released"`
-	PortalURL string               `json:"portal_url,omitempty"`
-	Subjects  []SubjectMarkSummary `json:"subjects"`
+	StudentID     string               `json:"student_id"`
+	TermID        string               `json:"term_id,omitempty"`
+	Released      bool                 `json:"released"`
+	ReleaseStatus string               `json:"release_status,omitempty"`
+	PortalURL     string               `json:"portal_url,omitempty"`
+	Subjects      []SubjectMarkSummary `json:"subjects"`
 }
 
 // AcademicsReader is the consumer-side interface for Ema's academics service.
 type AcademicsReader interface {
 	GetStudentAttendanceSummary(ctx context.Context, schoolID, studentID string) (AttendanceSummary, error)
 	GetStudentMarksSummary(ctx context.Context, schoolID, studentID string) (MarksSummary, error)
+}
+
+// AcademicsTermReader is an optional extension implemented by AcademicsAdapter
+// to support explicit term_id queries without breaking simpler AcademicsReader mocks.
+type AcademicsTermReader interface {
+	AcademicsReader
+	GetStudentMarksSummaryForTerm(ctx context.Context, schoolID, studentID, termID string) (MarksSummary, error)
 }
 
 type SchoolProfile struct {
@@ -109,18 +118,113 @@ type ChatMessageResponse struct {
 
 // Service implements the Internal AI API gateway and outbound AI service client.
 type Service struct {
-	DB                   contracts.TenantDB
-	Billing              *billing.Service
-	Academics            AcademicsReader
-	InternalServiceToken string
-	AIServiceToken       string
-	ContextSigningKey    string
-	Environment          string
-	AIServiceBaseURL     string
-	PortalBaseURL        string
-	HTTPClient           *http.Client
-	ContextTTL           time.Duration
-	Now                  func() time.Time
+	DB                       contracts.TenantDB
+	Billing                  *billing.Service
+	Academics                AcademicsReader
+	InternalServiceToken     string
+	AIServiceToken           string
+	ContextSigningKey        string
+	Environment              string
+	AIServiceBaseURL         string
+	PortalBaseURL            string
+	AllowInsecureAITransport bool
+	HTTPClient               *http.Client
+	ContextTTL               time.Duration
+	Now                      func() time.Time
+}
+
+// Validate checks mandatory gateway dependencies, credential separation, and
+// outbound transport security at server startup.
+func (s *Service) Validate() error {
+	if s == nil {
+		return errors.New("internalapi: service is nil")
+	}
+	if s.DB == nil {
+		return errors.New("internalapi: tenant DB is required")
+	}
+	if s.Academics == nil {
+		return errors.New("internalapi: academics reader is required")
+	}
+	if s.Billing == nil {
+		return errors.New("internalapi: billing service is required")
+	}
+	internalTok := strings.TrimSpace(s.InternalServiceToken)
+	aiTok := strings.TrimSpace(s.AIServiceToken)
+	signKey := strings.TrimSpace(s.ContextSigningKey)
+	if internalTok == "" {
+		return errors.New("internalapi: INTERNAL_SERVICE_TOKEN is required")
+	}
+	if aiTok == "" {
+		return errors.New("internalapi: AI_SERVICE_TOKEN is required")
+	}
+	if signKey == "" {
+		return errors.New("internalapi: CONTEXT_SIGNING_KEY is required")
+	}
+	if internalTok == aiTok {
+		return errors.New("internalapi: INTERNAL_SERVICE_TOKEN and AI_SERVICE_TOKEN must be distinct")
+	}
+	if internalTok == signKey {
+		return errors.New("internalapi: INTERNAL_SERVICE_TOKEN and CONTEXT_SIGNING_KEY must be distinct")
+	}
+	if aiTok == signKey {
+		return errors.New("internalapi: AI_SERVICE_TOKEN and CONTEXT_SIGNING_KEY must be distinct")
+	}
+	if err := validateAITransportURL(s.aiBaseURL(), s.Environment, s.AllowInsecureAITransport); err != nil {
+		return err
+	}
+	if err := validatePortalURL(s.portalBaseURL(), s.Environment); err != nil {
+		return err
+	}
+	return nil
+}
+
+func isStrictProductionEnv(env string) bool {
+	norm := strings.ToLower(strings.TrimSpace(env))
+	return norm == "production" || norm == "prod" || norm == "staging"
+}
+
+func validateAITransportURL(raw, env string, allowInsecure bool) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return contracts.Fail(http.StatusInternalServerError, "AI_SERVICE_NOT_CONFIGURED", "AI service base URL is not configured.")
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Host == "" || parsed.User != nil {
+		return contracts.Fail(http.StatusInternalServerError, "AI_SERVICE_NOT_CONFIGURED", "AI service base URL is invalid.")
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "https":
+		return nil
+	case "http":
+		if isStrictProductionEnv(env) {
+			return contracts.Fail(http.StatusBadGateway, "INSECURE_AI_TRANSPORT", "AI service URL must use HTTPS in production environment.")
+		}
+		if !allowInsecure {
+			return contracts.Fail(http.StatusBadGateway, "INSECURE_AI_TRANSPORT", "Insecure HTTP AI transport requires explicit non-production configuration.")
+		}
+		return nil
+	default:
+		return contracts.Fail(http.StatusInternalServerError, "AI_SERVICE_NOT_CONFIGURED", "AI service base URL must use HTTPS.")
+	}
+}
+
+func validatePortalURL(raw, env string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return errors.New("internalapi: portal base URL is required")
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Host == "" || parsed.User != nil {
+		return errors.New("internalapi: portal base URL is invalid")
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if isStrictProductionEnv(env) && scheme != "https" {
+		return errors.New("internalapi: portal base URL must use HTTPS in production and staging")
+	}
+	if scheme != "https" && scheme != "http" {
+		return errors.New("internalapi: portal base URL must use HTTP or HTTPS")
+	}
+	return nil
 }
 
 func (s *Service) signingKey() string {
@@ -170,7 +274,7 @@ func (s *Service) aiBaseURL() string {
 	if s != nil && strings.TrimSpace(s.AIServiceBaseURL) != "" {
 		return strings.TrimRight(strings.TrimSpace(s.AIServiceBaseURL), "/")
 	}
-	return "http://ai_service:8000/api/v1/ai"
+	return ""
 }
 
 func (s *Service) portalBaseURL() string {
@@ -180,18 +284,31 @@ func (s *Service) portalBaseURL() string {
 	return "https://portal.ikonex.ac.ke"
 }
 
+func generateDelegatedSessionToken() (string, error) {
+	var buf [32]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf[:]), nil
+}
+
 // AuthenticateInternalRequest validates the internal service credential (Authorization: Bearer
 // or X-Internal-Service-Token), HMAC-signed X-User-Context, and X-Delegated-Session, then
-// verifies active membership and active chat_sessions delegation inside the tenant DB.
+// verifies active membership (matching role) and active chat_sessions delegation inside the tenant DB.
 func (s *Service) AuthenticateInternalRequest(r *http.Request) (UserContext, contracts.Principal, error) {
 	if s == nil || s.DB == nil {
 		return UserContext{}, contracts.Principal{}, contracts.Fail(http.StatusInternalServerError, "INTERNAL_ERROR", "The request could not be completed.")
 	}
-	if err := VerifyServiceToken(ExtractServiceToken(r), s.InternalServiceToken); err != nil {
+	internalTok := strings.TrimSpace(s.InternalServiceToken)
+	signKey := s.signingKey()
+	if internalTok == "" || signKey == "" || internalTok == signKey {
+		return UserContext{}, contracts.Principal{}, contracts.Fail(http.StatusInternalServerError, "INTERNAL_ERROR", "Gateway credentials are not properly configured.")
+	}
+	if err := VerifyServiceToken(ExtractServiceToken(r), internalTok); err != nil {
 		return UserContext{}, contracts.Principal{}, err
 	}
 	now := s.now()
-	uctx, err := VerifyUserContext(r.Header.Get(HeaderUserContext), s.signingKey(), now)
+	uctx, err := VerifyUserContext(r.Header.Get(HeaderUserContext), signKey, now)
 	if err != nil {
 		return UserContext{}, contracts.Principal{}, err
 	}
@@ -200,10 +317,10 @@ func (s *Service) AuthenticateInternalRequest(r *http.Request) (UserContext, con
 		UserID:       uctx.UserID,
 		SchoolID:     uctx.SchoolID,
 		MembershipID: uctx.MembershipID,
-		Role:         uctx.Role,
+		Role:         strings.ToLower(strings.TrimSpace(uctx.Role)),
 	}
 	delegatedRaw := strings.TrimSpace(r.Header.Get(HeaderDelegatedSession))
-	if (uctx.Channel == "whatsapp" || uctx.Channel == "in_app") && delegatedRaw == "" {
+	if delegatedRaw == "" {
 		return UserContext{}, contracts.Principal{}, contracts.Fail(http.StatusUnauthorized, "MISSING_DELEGATED_SESSION", "X-Delegated-Session header is required for chat sessions.")
 	}
 
@@ -213,9 +330,14 @@ func (s *Service) AuthenticateInternalRequest(r *http.Request) (UserContext, con
 			SELECT EXISTS(
 				SELECT 1 FROM memberships m
 				JOIN users u ON u.id = m.user_id
-				WHERE m.school_id = $1 AND m.id = $2 AND m.user_id = $3 AND m.status = 'active' AND u.is_active
+				WHERE m.school_id = $1
+				  AND m.id = $2
+				  AND m.user_id = $3
+				  AND LOWER(m.role) = $4
+				  AND m.status = 'active'
+				  AND u.is_active = TRUE
 			)`,
-			p.SchoolID, p.MembershipID, p.UserID,
+			p.SchoolID, p.MembershipID, p.UserID, p.Role,
 		).Scan(&activeMembership); err != nil {
 			return err
 		}
@@ -223,29 +345,25 @@ func (s *Service) AuthenticateInternalRequest(r *http.Request) (UserContext, con
 			return contracts.Fail(http.StatusForbidden, "FORBIDDEN", "User does not have an active membership in this school.")
 		}
 
-		if uctx.Channel == "whatsapp" || delegatedRaw != "" {
-			if delegatedRaw == "" {
-				return contracts.Fail(http.StatusUnauthorized, "MISSING_DELEGATED_SESSION", "X-Delegated-Session header is required.")
-			}
-			tokenHash := HashDelegatedToken(delegatedRaw)
-			var sessionValid bool
-			if err := tx.QueryRow(r.Context(), `
-				SELECT EXISTS(
-					SELECT 1 FROM chat_sessions
-					WHERE school_id = $1
-					  AND ($2 = '' OR id = NULLIF($2, '')::uuid)
-					  AND guardian_user_id = $3
-					  AND access_token_hash = $4
-					  AND state = 'VERIFIED'
-					  AND expires_at > $5
-				)`,
-				p.SchoolID, uctx.SessionID, p.UserID, tokenHash, now,
-			).Scan(&sessionValid); err != nil {
-				return err
-			}
-			if !sessionValid {
-				return contracts.Fail(http.StatusUnauthorized, "SESSION_EXPIRED", "Delegated session is not verified or has expired.")
-			}
+		tokenHash := HashDelegatedToken(delegatedRaw)
+		var sessionValid bool
+		if err := tx.QueryRow(r.Context(), `
+			SELECT EXISTS(
+				SELECT 1 FROM chat_sessions
+				WHERE school_id = $1
+				  AND id = $2
+				  AND guardian_user_id = $3
+				  AND channel = $4
+				  AND access_token_hash = $5
+				  AND state = 'VERIFIED'
+				  AND expires_at > $6
+			)`,
+			p.SchoolID, uctx.SessionID, p.UserID, uctx.Channel, tokenHash, now,
+		).Scan(&sessionValid); err != nil {
+			return err
+		}
+		if !sessionValid {
+			return contracts.Fail(http.StatusUnauthorized, "SESSION_EXPIRED", "Delegated session is not verified or has expired.")
 		}
 		return nil
 	})
@@ -283,7 +401,88 @@ func (s *Service) requireGuardianOwnsStudentTx(ctx context.Context, tx pgx.Tx, s
 	return nil
 }
 
-func (s *Service) GetSchoolProfile(ctx context.Context, p contracts.Principal) (SchoolProfile, error) {
+// recordMandatoryAIAuditTx inserts a sanitized audit record into ai_action_logs
+// inside an active tenant transaction. Any failure aborts the enclosing operation
+// (fail-closed mandatory audit guarantee).
+func recordMandatoryAIAuditTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	uctx UserContext,
+	p contracts.Principal,
+	feature, intent string,
+	endpoints []string,
+	actionTaken string,
+	metadata map[string]any,
+) (string, error) {
+	safeFeature, err := sanitizeAuditField("feature", feature, maxAIAuditFeatureLen, true)
+	if err != nil {
+		return "", err
+	}
+	safeIntent, err := sanitizeAuditField("intent", intent, maxAIAuditIntentLen, false)
+	if err != nil {
+		return "", err
+	}
+	safeAction, err := sanitizeAuditField("action_taken", actionTaken, maxAIAuditActionLen, false)
+	if err != nil {
+		return "", err
+	}
+	safeEndpoints := sanitizeAuditEndpoints(endpoints)
+	endpointsJSON, err := json.Marshal(safeEndpoints)
+	if err != nil {
+		return "", contracts.Fail(http.StatusInternalServerError, "AUDIT_LOG_FAILED", "Unable to record mandatory AI audit log.")
+	}
+	safeMeta, err := SanitizeMetadataStrict(metadata)
+	if err != nil {
+		return "", err
+	}
+	metaJSON, err := json.Marshal(safeMeta)
+	if err != nil {
+		return "", contracts.Fail(http.StatusInternalServerError, "AUDIT_LOG_FAILED", "Unable to record mandatory AI audit log.")
+	}
+
+	var sessionPtr *string
+	if sid := strings.TrimSpace(uctx.SessionID); sid != "" {
+		sessionPtr = &sid
+	}
+	channel := strings.TrimSpace(uctx.Channel)
+	if channel == "" {
+		channel = "in_app"
+	}
+
+	var logID string
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO ai_action_logs (
+			school_id, user_id, session_id, channel, feature, intent, endpoints_read, action_taken, metadata
+		)
+		VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''), $7, NULLIF($8, ''), $9)
+		RETURNING id`,
+		p.SchoolID, p.UserID, sessionPtr, channel,
+		safeFeature, safeIntent, endpointsJSON, safeAction, metaJSON,
+	).Scan(&logID); err != nil {
+		return "", contracts.Fail(http.StatusInternalServerError, "AUDIT_LOG_FAILED", "Mandatory AI audit log could not be persisted.")
+	}
+	return logID, nil
+}
+
+func (s *Service) recordMandatoryAIAudit(
+	ctx context.Context,
+	uctx UserContext,
+	p contracts.Principal,
+	feature, intent string,
+	endpoints []string,
+	actionTaken string,
+	metadata map[string]any,
+) error {
+	if s == nil || s.DB == nil {
+		return contracts.Fail(http.StatusInternalServerError, "AUDIT_LOG_FAILED", "Mandatory AI audit log could not be persisted.")
+	}
+	return s.DB.WithTenantTx(ctx, p, func(tx pgx.Tx) error {
+		_, err := recordMandatoryAIAuditTx(ctx, tx, uctx, p, feature, intent, endpoints, actionTaken, metadata)
+		return err
+	})
+}
+
+func (s *Service) GetSchoolProfile(ctx context.Context, uctx UserContext, p contracts.Principal) (SchoolProfile, error) {
 	var profile SchoolProfile
 	err := s.DB.WithTenantTx(ctx, p, func(tx pgx.Tx) error {
 		if err := tx.QueryRow(ctx, `
@@ -311,12 +510,19 @@ func (s *Service) GetSchoolProfile(ctx context.Context, p contracts.Principal) (
 				p.SchoolID,
 			).Scan(&profile.ContactPhone, &profile.ContactEmail, &profile.OfficeHours)
 		}
-		return nil
+		_, err := recordMandatoryAIAuditTx(
+			ctx, tx, uctx, p,
+			"internal_read", "school_profile",
+			[]string{"/api/v1/internal/school-profile"},
+			"read_school_profile",
+			map[string]any{"school_id": p.SchoolID},
+		)
+		return err
 	})
 	return profile, err
 }
 
-func (s *Service) GetParentChildren(ctx context.Context, p contracts.Principal, pathUserID string) ([]ParentChild, error) {
+func (s *Service) GetParentChildren(ctx context.Context, uctx UserContext, p contracts.Principal, pathUserID string) ([]ParentChild, error) {
 	if !contracts.ValidID(pathUserID) {
 		return nil, contracts.Fail(http.StatusBadRequest, "INVALID_USER_ID", "A valid user_id is required.")
 	}
@@ -347,7 +553,17 @@ func (s *Service) GetParentChildren(ctx context.Context, p contracts.Principal, 
 			}
 			children = append(children, child)
 		}
-		return rows.Err()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		_, err = recordMandatoryAIAuditTx(
+			ctx, tx, uctx, p,
+			"internal_read", "parent_children",
+			[]string{"/api/v1/internal/parents/" + pathUserID + "/children"},
+			"read_parent_children",
+			map[string]any{"children_count": len(children)},
+		)
+		return err
 	})
 	return children, err
 }
@@ -362,7 +578,19 @@ func (s *Service) GetInternalStudentFeeBalance(ctx context.Context, uctx UserCon
 			return err
 		}
 		var err error
+		// GetStudentFeeBalanceTx enforces student_guardians.is_fee_payer = TRUE
+		// (ADR / API_CONTRACTS.md established policy).
 		out, err = s.Billing.GetStudentFeeBalanceTx(ctx, tx, p, studentID)
+		if err != nil {
+			return err
+		}
+		_, err = recordMandatoryAIAuditTx(
+			ctx, tx, uctx, p,
+			"internal_read", "fee_balance",
+			[]string{"/api/v1/internal/students/" + studentID + "/fee-balance"},
+			"read_fee_balance",
+			map[string]any{"student_id": studentID},
+		)
 		return err
 	})
 	return out, err
@@ -378,10 +606,23 @@ func (s *Service) GetInternalAttendanceSummary(ctx context.Context, uctx UserCon
 	if s.Academics == nil {
 		return AttendanceSummary{}, contracts.Fail(http.StatusServiceUnavailable, "ACADEMICS_UNAVAILABLE", "Academics service is not configured.")
 	}
-	return s.Academics.GetStudentAttendanceSummary(ctx, uctx.SchoolID, studentID)
+	summary, err := s.Academics.GetStudentAttendanceSummary(ctx, uctx.SchoolID, studentID)
+	if err != nil {
+		return AttendanceSummary{}, err
+	}
+	if err := s.recordMandatoryAIAudit(
+		ctx, uctx, p,
+		"internal_read", "attendance_summary",
+		[]string{"/api/v1/internal/students/" + studentID + "/attendance-summary"},
+		"read_attendance_summary",
+		map[string]any{"student_id": studentID},
+	); err != nil {
+		return AttendanceSummary{}, err
+	}
+	return summary, nil
 }
 
-func (s *Service) GetInternalMarksSummary(ctx context.Context, uctx UserContext, p contracts.Principal, studentID string) (MarksSummary, error) {
+func (s *Service) GetInternalMarksSummary(ctx context.Context, uctx UserContext, p contracts.Principal, studentID string, termID ...string) (MarksSummary, error) {
 	err := s.DB.WithTenantTx(ctx, p, func(tx pgx.Tx) error {
 		return s.requireGuardianOwnsStudentTx(ctx, tx, uctx.SchoolID, uctx.UserID, studentID)
 	})
@@ -391,9 +632,30 @@ func (s *Service) GetInternalMarksSummary(ctx context.Context, uctx UserContext,
 	if s.Academics == nil {
 		return MarksSummary{}, contracts.Fail(http.StatusServiceUnavailable, "ACADEMICS_UNAVAILABLE", "Academics service is not configured.")
 	}
-	summary, err := s.Academics.GetStudentMarksSummary(ctx, uctx.SchoolID, studentID)
+
+	var requestedTerm string
+	if len(termID) > 0 {
+		requestedTerm = strings.TrimSpace(termID[0])
+	}
+	var summary MarksSummary
+	if requestedTerm != "" {
+		if termReader, ok := s.Academics.(AcademicsTermReader); ok {
+			summary, err = termReader.GetStudentMarksSummaryForTerm(ctx, uctx.SchoolID, studentID, requestedTerm)
+		} else {
+			summary, err = s.Academics.GetStudentMarksSummary(ctx, uctx.SchoolID, studentID)
+		}
+	} else {
+		summary, err = s.Academics.GetStudentMarksSummary(ctx, uctx.SchoolID, studentID)
+	}
 	if err != nil {
 		return MarksSummary{}, err
+	}
+	if summary.ReleaseStatus == "" {
+		if summary.Released {
+			summary.ReleaseStatus = ReleaseStatusReleased
+		} else {
+			summary.ReleaseStatus = ReleaseStatusUnreleased
+		}
 	}
 	// Non-negotiable Rule 9: WhatsApp carries minimal facts only. Keep the
 	// accurate release state so the assistant never states a false fact, but
@@ -402,6 +664,19 @@ func (s *Service) GetInternalMarksSummary(ctx context.Context, uctx UserContext,
 		summary.Subjects = []SubjectMarkSummary{}
 		summary.PortalURL = s.portalBaseURL() + "/parent/results"
 	}
+	if err := s.recordMandatoryAIAudit(
+		ctx, uctx, p,
+		"internal_read", "marks_summary",
+		[]string{"/api/v1/internal/students/" + studentID + "/marks-summary"},
+		"read_marks_summary",
+		map[string]any{
+			"student_id":     studentID,
+			"released":       summary.Released,
+			"release_status": summary.ReleaseStatus,
+		},
+	); err != nil {
+		return MarksSummary{}, err
+	}
 	return summary, nil
 }
 
@@ -409,157 +684,97 @@ func (s *Service) InitiateInternalSTKPush(ctx context.Context, uctx UserContext,
 	if s.Billing == nil {
 		return billing.STKPushInitiated{}, contracts.Fail(http.StatusServiceUnavailable, "BILLING_UNAVAILABLE", "Billing service is not configured.")
 	}
+	if !strings.EqualFold(strings.TrimSpace(p.Role), "parent") {
+		return billing.STKPushInitiated{}, contracts.Fail(http.StatusForbidden, "FORBIDDEN", "Only an active parent membership may initiate chat payments.")
+	}
+	parentConfirmed := in.ParentConfirmed != nil && *in.ParentConfirmed
+	if err := s.recordMandatoryAIAudit(
+		ctx, uctx, p,
+		"internal_payment", "stk_push",
+		[]string{"/api/v1/internal/payments/stk-push"},
+		"stk_push_attempted",
+		map[string]any{
+			"student_id":       in.StudentID,
+			"parent_confirmed": parentConfirmed,
+		},
+	); err != nil {
+		return billing.STKPushInitiated{}, err
+	}
+
 	in.Source = "chat"
-	return s.Billing.InitiateSTKPush(ctx, p, in, true)
-}
-
-func isSensitiveKey(k string) bool {
-	lower := strings.ToLower(strings.TrimSpace(k))
-	clean := strings.ReplaceAll(strings.ReplaceAll(lower, "-", "_"), " ", "_")
-	if strings.Contains(clean, "x_internal") || strings.Contains(clean, "x_user_context") || strings.Contains(clean, "x_delegated") {
-		return true
-	}
-	for _, part := range strings.Split(clean, "_") {
-		switch part {
-		case "key", "keys", "apikey", "privkey", "pubkey",
-			"token", "tokens", "secret", "secrets",
-			"password", "passwords", "otp", "passkey", "passkeys",
-			"auth", "authorization", "bearer", "cookie", "cookies",
-			"signature", "signatures", "credential", "credentials",
-			"pin", "pins", "cvv", "delegated":
-			return true
+	res, err := s.Billing.InitiateSTKPush(ctx, p, in, true)
+	if err != nil {
+		errCode := "INTERNAL_ERROR"
+		var apiErr *contracts.APIError
+		if errors.As(err, &apiErr) && apiErr.Code != "" {
+			errCode = apiErr.Code
 		}
+		_ = s.recordMandatoryAIAudit(
+			ctx, uctx, p,
+			"internal_payment", "stk_push",
+			[]string{"/api/v1/internal/payments/stk-push"},
+			"stk_push_failed",
+			map[string]any{
+				"student_id": in.StudentID,
+				"error_code": errCode,
+			},
+		)
+		return billing.STKPushInitiated{}, err
 	}
-	return false
-}
 
-func sanitizeValue(val any) any {
-	switch v := val.(type) {
-	case map[string]any:
-		return sanitizeMap(v)
-	case []any:
-		cleanedSlice := make([]any, 0, len(v))
-		for _, item := range v {
-			cleanedSlice = append(cleanedSlice, sanitizeValue(item))
-		}
-		return cleanedSlice
-	default:
-		return v
+	if err := s.recordMandatoryAIAudit(
+		ctx, uctx, p,
+		"internal_payment", "stk_push",
+		[]string{"/api/v1/internal/payments/stk-push"},
+		"stk_push_accepted",
+		map[string]any{
+			"student_id":     in.StudentID,
+			"stk_request_id": res.STKRequestID,
+			"status":         res.Status,
+		},
+	); err != nil {
+		return billing.STKPushInitiated{}, err
 	}
-}
-
-func sanitizeMap(in map[string]any) map[string]any {
-	if in == nil {
-		return nil
-	}
-	out := make(map[string]any, len(in))
-	for k, v := range in {
-		if isSensitiveKey(k) {
-			continue
-		}
-		out[k] = sanitizeValue(v)
-	}
-	return out
-}
-
-// SanitizeMetadata strips sensitive keys (passwords, tokens, keys, OTPs, signatures, credentials)
-// recursively at any nesting level.
-func SanitizeMetadata(in map[string]any) map[string]any {
-	return sanitizeMap(in)
-}
-
-func sanitizeMetadata(in map[string]any) map[string]any {
-	return SanitizeMetadata(in)
-}
-
-func generateDelegatedSessionToken() (string, error) {
-	var buf [32]byte
-	if _, err := rand.Read(buf[:]); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(buf[:]), nil
-}
-
-const (
-	maxAIAuditLabelLen    = 100
-	maxAIAuditEndpointLen = 300
-	maxAIAuditEndpoints   = 50
-)
-
-// sanitizeAuditLabel trims and bounds a short descriptive audit field and
-// removes anything that looks like a query string or fragment, which is where
-// credentials and tokens are commonly leaked.
-func sanitizeAuditLabel(value string) string {
-	trimmed := strings.TrimSpace(value)
-	if idx := strings.IndexAny(trimmed, "?#"); idx >= 0 {
-		trimmed = trimmed[:idx]
-	}
-	trimmed = strings.Map(func(r rune) rune {
-		if r < 32 || r == 127 {
-			return -1
-		}
-		return r
-	}, trimmed)
-	if len(trimmed) > maxAIAuditLabelLen {
-		trimmed = trimmed[:maxAIAuditLabelLen]
-	}
-	return strings.TrimSpace(trimmed)
-}
-
-// sanitizeAuditEndpoints keeps only bounded path/URL entries without query
-// strings or fragments, deduplicating them and dropping malformed values.
-func sanitizeAuditEndpoints(in []string) []string {
-	out := make([]string, 0, len(in))
-	seen := make(map[string]bool, len(in))
-	for _, raw := range in {
-		cleaned := strings.TrimSpace(raw)
-		if idx := strings.IndexAny(cleaned, "?#"); idx >= 0 {
-			cleaned = cleaned[:idx]
-		}
-		cleaned = strings.Map(func(r rune) rune {
-			if r < 32 || r == 127 {
-				return -1
-			}
-			return r
-		}, cleaned)
-		lower := strings.ToLower(cleaned)
-		if cleaned == "" || len(cleaned) > maxAIAuditEndpointLen ||
-			!(strings.HasPrefix(cleaned, "/") || strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")) {
-			continue
-		}
-		if seen[cleaned] {
-			continue
-		}
-		seen[cleaned] = true
-		out = append(out, cleaned)
-		if len(out) >= maxAIAuditEndpoints {
-			break
-		}
-	}
-	return out
+	return res, nil
 }
 
 func (s *Service) RecordAIAuditLog(ctx context.Context, uctx UserContext, p contracts.Principal, in AIAuditLogInput) (string, error) {
-	feature := sanitizeAuditLabel(in.Feature)
-	if feature == "" {
-		return "", contracts.Fail(http.StatusUnprocessableEntity, "INVALID_AI_AUDIT_LOG", "feature is required.")
+	if s == nil || s.DB == nil {
+		return "", contracts.Fail(http.StatusInternalServerError, "INTERNAL_ERROR", "The request could not be completed.")
+	}
+	feature, err := sanitizeAuditField("feature", in.Feature, maxAIAuditFeatureLen, true)
+	if err != nil {
+		return "", err
+	}
+	intent, err := sanitizeAuditField("intent", in.Intent, maxAIAuditIntentLen, false)
+	if err != nil {
+		return "", err
+	}
+	actionTaken, err := sanitizeAuditField("action_taken", in.ActionTaken, maxAIAuditActionLen, false)
+	if err != nil {
+		return "", err
 	}
 	endpoints := sanitizeAuditEndpoints(in.EndpointsRead)
 	endpointsJSON, err := json.Marshal(endpoints)
 	if err != nil {
 		return "", contracts.Fail(http.StatusUnprocessableEntity, "INVALID_AI_AUDIT_LOG", "endpoints_read must be valid JSON.")
 	}
-	safeMeta := sanitizeMetadata(in.Metadata)
+	safeMeta, err := SanitizeMetadataStrict(in.Metadata)
+	if err != nil {
+		return "", err
+	}
 	metaJSON, err := json.Marshal(safeMeta)
 	if err != nil {
 		return "", contracts.Fail(http.StatusUnprocessableEntity, "INVALID_AI_AUDIT_LOG", "metadata must be valid JSON.")
 	}
-	intent := sanitizeAuditLabel(in.Intent)
-	actionTaken := sanitizeAuditLabel(in.ActionTaken)
 
 	sessionID := strings.TrimSpace(in.SessionID)
+	uctxSessionID := strings.TrimSpace(uctx.SessionID)
+	if sessionID != "" && uctxSessionID != "" && sessionID != uctxSessionID {
+		return "", contracts.Fail(http.StatusForbidden, "FORBIDDEN", "session_id must match the authenticated session.")
+	}
 	if sessionID == "" {
-		sessionID = uctx.SessionID
+		sessionID = uctxSessionID
 	}
 	if sessionID != "" && !contracts.ValidID(sessionID) {
 		return "", contracts.Fail(http.StatusUnprocessableEntity, "INVALID_AI_AUDIT_LOG", "session_id must be a valid UUID.")
@@ -573,14 +788,17 @@ func (s *Service) RecordAIAuditLog(ctx context.Context, uctx UserContext, p cont
 			if err := tx.QueryRow(ctx, `
 				SELECT EXISTS(
 					SELECT 1 FROM chat_sessions
-					WHERE school_id = $1 AND id = $2 AND guardian_user_id = $3
+					WHERE school_id = $1
+					  AND id = $2
+					  AND guardian_user_id = $3
+					  AND channel = $4
 				)`,
-				p.SchoolID, sessionID, p.UserID,
+				p.SchoolID, sessionID, p.UserID, uctx.Channel,
 			).Scan(&sessionExists); err != nil {
 				return err
 			}
 			if !sessionExists {
-				return contracts.Fail(http.StatusUnprocessableEntity, "INVALID_AI_AUDIT_LOG", "session_id does not reference an owned chat session.")
+				return contracts.Fail(http.StatusForbidden, "FORBIDDEN", "session_id does not reference an owned chat session.")
 			}
 			validSessionID = &sessionID
 		}
@@ -600,16 +818,20 @@ func (s *Service) RecordAIAuditLog(ctx context.Context, uctx UserContext, p cont
 // ForwardParentQuery implements AIForwarder and powers the in-app chat proxy.
 func (s *Service) ForwardParentQuery(ctx context.Context, input AIParentQueryInput) (string, error) {
 	aiURL := s.aiBaseURL()
-	isProd := false
-	if s != nil && (strings.EqualFold(s.Environment, "production") || strings.EqualFold(s.Environment, "prod")) {
-		isProd = true
-	}
-	if isProd && !strings.HasPrefix(strings.ToLower(aiURL), "https://") {
-		return "", contracts.Fail(http.StatusBadGateway, "INSECURE_AI_TRANSPORT", "AI service URL must use HTTPS in production environment.")
+	if err := validateAITransportURL(aiURL, s.Environment, s.AllowInsecureAITransport); err != nil {
+		return "", err
 	}
 	aiToken := s.aiServiceToken()
 	if aiToken == "" {
 		return "", contracts.Fail(http.StatusInternalServerError, "AI_SERVICE_NOT_CONFIGURED", "AI service authorization token is not configured.")
+	}
+	signKey := s.signingKey()
+	if signKey == "" {
+		return "", contracts.Fail(http.StatusInternalServerError, "MISSING_SIGNING_KEY", "Context signing key is not configured.")
+	}
+	internalTok := strings.TrimSpace(s.InternalServiceToken)
+	if (internalTok != "" && (aiToken == internalTok || signKey == internalTok)) || aiToken == signKey {
+		return "", contracts.Fail(http.StatusInternalServerError, "AI_SERVICE_NOT_CONFIGURED", "AI service credentials must be independent.")
 	}
 
 	now := s.now()
@@ -625,7 +847,7 @@ func (s *Service) ForwardParentQuery(ctx context.Context, input AIParentQueryInp
 		Channel:      input.Channel,
 		SessionID:    input.SessionID,
 		Exp:          exp.UTC().Unix(),
-	}, s.signingKey())
+	}, signKey)
 	if err != nil {
 		return "", err
 	}
@@ -647,7 +869,6 @@ func (s *Service) ForwardParentQuery(ctx context.Context, input AIParentQueryInp
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(HeaderAuthorization, "Bearer "+aiToken)
-	req.Header.Set(HeaderInternalServiceToken, aiToken)
 	req.Header.Set(HeaderUserContext, signedCtx)
 	if strings.TrimSpace(input.DelegatedToken) != "" {
 		req.Header.Set(HeaderDelegatedSession, strings.TrimSpace(input.DelegatedToken))
@@ -686,6 +907,9 @@ const maxChatMessageLen = 4000
 
 // HandleChatProxy serves POST /api/v1/chat/message for authenticated in-app parents.
 func (s *Service) HandleChatProxy(ctx context.Context, p contracts.Principal, in ChatMessageInput) (ChatMessageResponse, error) {
+	if s == nil || s.DB == nil {
+		return ChatMessageResponse{}, contracts.Fail(http.StatusInternalServerError, "INTERNAL_ERROR", "The request could not be completed.")
+	}
 	if !contracts.ValidID(p.UserID) || !contracts.ValidID(p.SchoolID) || !contracts.ValidID(p.MembershipID) || strings.TrimSpace(p.Role) == "" {
 		return ChatMessageResponse{}, contracts.Fail(http.StatusUnauthorized, "UNAUTHENTICATED", "Authentication is required.")
 	}
@@ -712,71 +936,103 @@ func (s *Service) HandleChatProxy(ctx context.Context, p contracts.Principal, in
 	tokenHash := HashDelegatedToken(delegatedToken)
 	sessionID := strings.TrimSpace(in.SessionID)
 
-	if s.DB != nil {
-		if err := s.DB.WithTenantTx(ctx, p, func(tx pgx.Tx) error {
-			var activeParent bool
-			if err := tx.QueryRow(ctx, `
-				SELECT EXISTS(
-					SELECT 1 FROM memberships
-					WHERE school_id = $1 AND id = $2 AND user_id = $3
-					  AND status = 'active' AND role = 'parent'
-				)`,
-				p.SchoolID, p.MembershipID, p.UserID,
-			).Scan(&activeParent); err != nil {
+	if err := s.DB.WithTenantTx(ctx, p, func(tx pgx.Tx) error {
+		var activeParent bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS(
+				SELECT 1 FROM memberships m
+				JOIN users u ON u.id = m.user_id
+				WHERE m.school_id = $1
+				  AND m.id = $2
+				  AND m.user_id = $3
+				  AND m.status = 'active'
+				  AND LOWER(m.role) = 'parent'
+				  AND u.is_active = TRUE
+			)`,
+			p.SchoolID, p.MembershipID, p.UserID,
+		).Scan(&activeParent); err != nil {
+			return err
+		}
+		if !activeParent {
+			return contracts.Fail(http.StatusForbidden, "FORBIDDEN", "An active parent membership is required for the parent assistant.")
+		}
+		if in.StudentID != "" {
+			if err := s.requireGuardianOwnsStudentTx(ctx, tx, p.SchoolID, p.UserID, in.StudentID); err != nil {
 				return err
 			}
-			if !activeParent {
-				return contracts.Fail(http.StatusForbidden, "FORBIDDEN", "An active parent membership is required for the parent assistant.")
-			}
-			if in.StudentID != "" {
-				if err := s.requireGuardianOwnsStudentTx(ctx, tx, p.SchoolID, p.UserID, in.StudentID); err != nil {
-					return err
-				}
-			}
-			var studentPtr *string
-			if in.StudentID != "" {
-				sid := in.StudentID
-				studentPtr = &sid
-			}
-			if sessionID != "" {
-				res, err := tx.Exec(ctx, `
-					UPDATE chat_sessions
-					SET access_token_hash = $1,
-					    state = 'VERIFIED',
-					    verified_at = $2,
-					    expires_at = $3,
-					    student_id = COALESCE($4, student_id),
-					    updated_at = NOW()
-					WHERE school_id = $5 AND id = $6 AND guardian_user_id = $7 AND channel = 'in_app'`,
-					tokenHash, now, expiresAt, studentPtr, p.SchoolID, sessionID, p.UserID,
-				)
-				if err != nil {
-					return err
-				}
-				if res.RowsAffected() == 0 {
-					return contracts.Fail(http.StatusNotFound, "SESSION_NOT_FOUND", "In-app chat session not found.")
-				}
-				return nil
-			}
-			return tx.QueryRow(ctx, `
-				INSERT INTO chat_sessions (
-					school_id, channel, student_id, guardian_user_id, state,
-					access_token_hash, verified_at, expires_at
-				)
-				VALUES ($1, 'in_app', $2, $3, 'VERIFIED', $4, $5, $6)
-				RETURNING id`,
-				p.SchoolID, studentPtr, p.UserID, tokenHash, now, expiresAt,
-			).Scan(&sessionID)
-		}); err != nil {
-			return ChatMessageResponse{}, err
 		}
+		var studentPtr *string
+		if in.StudentID != "" {
+			sid := in.StudentID
+			studentPtr = &sid
+		}
+		if sessionID != "" {
+			var existingState string
+			var existingExpires *time.Time
+			err := tx.QueryRow(ctx, `
+				SELECT state, expires_at
+				FROM chat_sessions
+				WHERE school_id = $1
+				  AND id = $2
+				  AND guardian_user_id = $3
+				  AND channel = 'in_app'
+				FOR UPDATE`,
+				p.SchoolID, sessionID, p.UserID,
+			).Scan(&existingState, &existingExpires)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return contracts.Fail(http.StatusNotFound, "SESSION_NOT_FOUND", "In-app chat session not found.")
+			}
+			if err != nil {
+				return err
+			}
+			if existingState != "VERIFIED" || existingExpires == nil || !existingExpires.After(now) {
+				return contracts.Fail(http.StatusUnauthorized, "SESSION_EXPIRED", "In-app chat session has expired.")
+			}
+			if _, err := tx.Exec(ctx, `
+				UPDATE chat_sessions
+				SET access_token_hash = $1,
+				    verified_at = $2,
+				    expires_at = $3,
+				    student_id = COALESCE($4, student_id),
+				    updated_at = NOW()
+				WHERE school_id = $5
+				  AND id = $6
+				  AND guardian_user_id = $7
+				  AND channel = 'in_app'`,
+				tokenHash, now, expiresAt, studentPtr, p.SchoolID, sessionID, p.UserID,
+			); err != nil {
+				return err
+			}
+			return nil
+		}
+		return tx.QueryRow(ctx, `
+			INSERT INTO chat_sessions (
+				school_id, channel, student_id, guardian_user_id, state,
+				access_token_hash, verified_at, expires_at
+			)
+			VALUES ($1, 'in_app', $2, $3, 'VERIFIED', $4, $5, $6)
+			RETURNING id`,
+			p.SchoolID, studentPtr, p.UserID, tokenHash, now, expiresAt,
+		).Scan(&sessionID)
+	}); err != nil {
+		return ChatMessageResponse{}, err
+	}
+
+	uctx := UserContext{
+		UserID:       p.UserID,
+		SchoolID:     p.SchoolID,
+		MembershipID: p.MembershipID,
+		Role:         "parent",
+		Channel:      "in_app",
+		SessionID:    sessionID,
+		Exp:          expiresAt.UTC().Unix(),
 	}
 
 	reply, err := s.ForwardParentQuery(ctx, AIParentQueryInput{
 		UserID:         p.UserID,
 		SchoolID:       p.SchoolID,
 		MembershipID:   p.MembershipID,
-		Role:           p.Role,
+		Role:           "parent",
 		Channel:        "in_app",
 		SessionID:      sessionID,
 		StudentID:      in.StudentID,
@@ -785,25 +1041,29 @@ func (s *Service) HandleChatProxy(ctx context.Context, p contracts.Principal, in
 		DelegatedToken: delegatedToken,
 	})
 	if err != nil {
+		errCode := "AI_SERVICE_ERROR"
+		var apiErr *contracts.APIError
+		if errors.As(err, &apiErr) && apiErr.Code != "" {
+			errCode = apiErr.Code
+		}
+		_ = s.recordMandatoryAIAudit(
+			ctx, uctx, p,
+			"parent_chat", "chat_message",
+			[]string{"/api/v1/chat/message"},
+			"failed",
+			map[string]any{"message_chars": len(msg), "error_code": errCode},
+		)
 		return ChatMessageResponse{}, err
 	}
-	if s.DB != nil {
-		metaJSON, err := json.Marshal(map[string]any{"message_chars": len(msg)})
-		if err != nil {
-			return ChatMessageResponse{}, contracts.Fail(http.StatusInternalServerError, "INTERNAL_ERROR", "Unable to record the AI action.")
-		}
-		if err := s.DB.WithTenantTx(ctx, p, func(tx pgx.Tx) error {
-			_, err := tx.Exec(ctx, `
-				INSERT INTO ai_action_logs (
-					school_id, user_id, session_id, channel, feature, intent, endpoints_read, action_taken, metadata
-				)
-				VALUES ($1, $2, $3, 'in_app', 'parent_chat', 'chat_message', '[]'::jsonb, 'replied', $4)`,
-				p.SchoolID, p.UserID, sessionID, metaJSON,
-			)
-			return err
-		}); err != nil {
-			return ChatMessageResponse{}, err
-		}
+
+	if err := s.recordMandatoryAIAudit(
+		ctx, uctx, p,
+		"parent_chat", "chat_message",
+		[]string{"/api/v1/chat/message"},
+		"replied",
+		map[string]any{"message_chars": len(msg)},
+	); err != nil {
+		return ChatMessageResponse{}, err
 	}
 	return ChatMessageResponse{
 		Reply:     reply,
@@ -812,17 +1072,29 @@ func (s *Service) HandleChatProxy(ctx context.Context, p contracts.Principal, in
 	}, nil
 }
 
+// RegisterRoutes mounts all internal AI gateway routes and the in-app parent
+// chat proxy on mux. Production callers should prefer RegisterRoutesWithMiddleware
+// to attach authMiddleware.RequireAuth and authMiddleware.RequireTenant to
+// POST /api/v1/chat/message.
 func RegisterRoutes(mux *http.ServeMux, service *Service, identity contracts.Identity) {
+	RegisterRoutesWithMiddleware(mux, service, identity, nil)
+}
+
+// RegisterRoutesWithMiddleware mounts all internal AI gateway routes and wraps
+// the public parent chat endpoint (POST /api/v1/chat/message) with chatWrap
+// (e.g. authMiddleware.RequireAuth + RequireTenant). Internal endpoints always
+// enforce service-token + HMAC X-User-Context + X-Delegated-Session directly.
+func RegisterRoutesWithMiddleware(mux *http.ServeMux, service *Service, identity contracts.Identity, chatWrap func(http.Handler) http.Handler) {
 	if service == nil {
 		service = &Service{}
 	}
 	mux.HandleFunc("GET /api/v1/internal/school-profile", func(w http.ResponseWriter, r *http.Request) {
-		_, p, err := service.AuthenticateInternalRequest(r)
+		uctx, p, err := service.AuthenticateInternalRequest(r)
 		if err != nil {
 			contracts.WriteError(w, err)
 			return
 		}
-		profile, err := service.GetSchoolProfile(r.Context(), p)
+		profile, err := service.GetSchoolProfile(r.Context(), uctx, p)
 		if err != nil {
 			contracts.WriteError(w, err)
 			return
@@ -831,12 +1103,12 @@ func RegisterRoutes(mux *http.ServeMux, service *Service, identity contracts.Ide
 	})
 
 	mux.HandleFunc("GET /api/v1/internal/parents/{user_id}/children", func(w http.ResponseWriter, r *http.Request) {
-		_, p, err := service.AuthenticateInternalRequest(r)
+		uctx, p, err := service.AuthenticateInternalRequest(r)
 		if err != nil {
 			contracts.WriteError(w, err)
 			return
 		}
-		children, err := service.GetParentChildren(r.Context(), p, r.PathValue("user_id"))
+		children, err := service.GetParentChildren(r.Context(), uctx, p, r.PathValue("user_id"))
 		if err != nil {
 			contracts.WriteError(w, err)
 			return
@@ -878,7 +1150,7 @@ func RegisterRoutes(mux *http.ServeMux, service *Service, identity contracts.Ide
 			contracts.WriteError(w, err)
 			return
 		}
-		summary, err := service.GetInternalMarksSummary(r.Context(), uctx, p, r.PathValue("id"))
+		summary, err := service.GetInternalMarksSummary(r.Context(), uctx, p, r.PathValue("id"), r.URL.Query().Get("term_id"))
 		if err != nil {
 			contracts.WriteError(w, err)
 			return
@@ -924,7 +1196,7 @@ func RegisterRoutes(mux *http.ServeMux, service *Service, identity contracts.Ide
 		contracts.Success(w, http.StatusCreated, map[string]any{"id": logID}, nil)
 	})
 
-	mux.HandleFunc("POST /api/v1/chat/message", func(w http.ResponseWriter, r *http.Request) {
+	var chatHandler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p, err := contracts.RequireIdentity(r, identity)
 		if err != nil {
 			contracts.WriteError(w, err)
@@ -942,6 +1214,10 @@ func RegisterRoutes(mux *http.ServeMux, service *Service, identity contracts.Ide
 		}
 		contracts.Success(w, http.StatusOK, res, nil)
 	})
+	if chatWrap != nil {
+		chatHandler = chatWrap(chatHandler)
+	}
+	mux.Handle("POST /api/v1/chat/message", chatHandler)
 }
 
 var _ AIForwarder = (*Service)(nil)

@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -44,11 +45,8 @@ func ValidateUserContext(ctx UserContext, now time.Time) error {
 	default:
 		return contracts.Fail(http.StatusUnauthorized, "INVALID_USER_CONTEXT", "User context channel must be 'whatsapp' or 'in_app'.")
 	}
-	if ctx.Channel == "whatsapp" && !contracts.ValidID(ctx.SessionID) {
-		return contracts.Fail(http.StatusUnauthorized, "INVALID_USER_CONTEXT", "WhatsApp user context requires a valid session_id.")
-	}
-	if ctx.SessionID != "" && !contracts.ValidID(ctx.SessionID) {
-		return contracts.Fail(http.StatusUnauthorized, "INVALID_USER_CONTEXT", "session_id must be a valid UUID.")
+	if !contracts.ValidID(ctx.SessionID) {
+		return contracts.Fail(http.StatusUnauthorized, "INVALID_USER_CONTEXT", "User context requires a valid session_id UUID.")
 	}
 	if ctx.Exp <= now.UTC().Unix() {
 		return contracts.Fail(http.StatusUnauthorized, "EXPIRED_USER_CONTEXT", "User context has expired.")
@@ -66,11 +64,8 @@ func SignUserContext(ctx UserContext, signingKey string) (string, error) {
 	if !contracts.ValidID(ctx.UserID) || !contracts.ValidID(ctx.SchoolID) || !contracts.ValidID(ctx.MembershipID) || strings.TrimSpace(ctx.Role) == "" || (ctx.Channel != "whatsapp" && ctx.Channel != "in_app") || ctx.Exp <= 0 {
 		return "", contracts.Fail(http.StatusUnprocessableEntity, "INVALID_USER_CONTEXT", "Cannot sign an incomplete user context.")
 	}
-	if ctx.Channel == "whatsapp" && !contracts.ValidID(ctx.SessionID) {
-		return "", contracts.Fail(http.StatusUnprocessableEntity, "INVALID_USER_CONTEXT", "WhatsApp user context requires a valid session_id.")
-	}
-	if ctx.SessionID != "" && !contracts.ValidID(ctx.SessionID) {
-		return "", contracts.Fail(http.StatusUnprocessableEntity, "INVALID_USER_CONTEXT", "session_id must be a valid UUID.")
+	if !contracts.ValidID(ctx.SessionID) {
+		return "", contracts.Fail(http.StatusUnprocessableEntity, "INVALID_USER_CONTEXT", "User context requires a valid session_id UUID.")
 	}
 	payloadBytes, err := json.Marshal(ctx)
 	if err != nil {
@@ -119,6 +114,9 @@ func VerifyUserContext(headerValue, signingKey string, now time.Time) (UserConte
 	dec.DisallowUnknownFields()
 	var parsed UserContext
 	if err := dec.Decode(&parsed); err != nil {
+		return UserContext{}, contracts.Fail(http.StatusUnauthorized, "INVALID_USER_CONTEXT", "Malformed JSON payload in X-User-Context.")
+	}
+	if err := dec.Decode(new(any)); err != io.EOF {
 		return UserContext{}, contracts.Fail(http.StatusUnauthorized, "INVALID_USER_CONTEXT", "Malformed JSON payload in X-User-Context.")
 	}
 	if err := ValidateUserContext(parsed, now); err != nil {
