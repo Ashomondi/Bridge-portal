@@ -183,6 +183,19 @@ These override convenience or "helpfulness" in any single task. See
     flat Daraja JSON (`{"ResultCode":0,"ResultDesc":"Accepted"}`), never the
     standard API envelope. Unmatched payment manual matching requires
     `billing.unmatched_payments.manage` (or `billing.fee_structures.manage`).
+- Internal AI Gateway (`backend/internal/internalapi`, mounted in `backend/cmd/server/main.go`):
+  - Requires three independent >= 32-char secrets: `INTERNAL_SERVICE_TOKEN`,
+    `AI_SERVICE_TOKEN`, and `CONTEXT_SIGNING_KEY`, plus `AI_SERVICE_BASE_URL`
+    (HTTPS mandatory in production/staging; set
+    `AI_SERVICE_ALLOW_INSECURE_HTTP=true` only in local dev/test) and
+    `PORTAL_BASE_URL`.
+  - Verify with real PostgreSQL:
+    `cd backend && CI=true DEV05_TEST_DATABASE_URL="$DEV05_TEST_DATABASE_URL" go test -count=1 -v ./internal/config ./cmd/server ./internal/internalapi`
+  - Security invariants: no credential fallbacks; `POST /api/v1/chat/message`
+    must stay behind `authMiddleware.RequireAuth` + `RequireTenant` and active
+    parent membership; every internal read/payment/chat exchange writes a
+    sanitized, fail-closed `ai_action_logs` entry; WhatsApp marks summaries
+    preserve accurate `released`/`release_status` while suppressing `subjects`.
 
 ## Where to look before asking the user
 

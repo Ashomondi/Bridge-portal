@@ -51,31 +51,29 @@ the protected change and propagate logging failure before claiming AC-29.
 
 ### Internal service authentication
 
-Internal calls require both a service credential and a delegated user context.
+Internal AI gateway routes (`/api/v1/internal/*`) are mounted in `backend/cmd/server/main.go` and require **three independent credentials** (all >= 32 chars, pairwise distinct, zero fallback):
 
-- `X-Internal-Service-Token: <INTERNAL_SERVICE_TOKEN>` is the shared service
-  secret (configured as `AI_SERVICE_SECRET_TOKEN` in Python). Go's
-  `RequireInternalService` middleware enforces it with a constant-time
-  comparison. It authenticates **only the calling service**; it does not
-  resolve a user, school, membership, or permission.
-- `X-User-Context: <base64url(json_payload)>.<hex(hmac_sha256(base64url_payload, INTERNAL_SERVICE_TOKEN))>`
-  is the short-lived delegated context (user, school, membership, channel,
-  session, `exp`). It is verified by the internal API route that consumes it,
-  which must also apply the same tenant, badge-permission, and
-  guardian-relationship checks as a frontend request. Unsigned user/school
-  headers are never delegation credentials.
+1. `INTERNAL_SERVICE_TOKEN` — authenticates trusted internal callers (`Authorization: Bearer <INTERNAL_SERVICE_TOKEN>` or `X-Internal-Service-Token`). It authenticates only the calling service and never grants data access by itself.
+2. `CONTEXT_SIGNING_KEY` — signs and verifies the short-lived HMAC-SHA256 delegated user context header:
+   - `X-User-Context: <base64url_raw(json_payload)>.<hex(hmac_sha256(base64url_payload, CONTEXT_SIGNING_KEY))>`
+   - Payload fields: `user_id`, `school_id`, `membership_id`, `role`, `channel` (`"whatsapp"` or `"in_app"`), `session_id` (UUID), and `exp` (Unix seconds, default 5-minute TTL).
+   - Verified in constant time **before** decoding JSON (`DisallowUnknownFields` + strict EOF check).
+3. `AI_SERVICE_TOKEN` — used exclusively for outbound backend -> AI service calls (`Authorization: Bearer <AI_SERVICE_TOKEN>`). Never accepted on inbound `/api/v1/internal/*` routes and never derived from `INTERNAL_SERVICE_TOKEN`.
 
-Both credentials are required; the service token alone grants no student or
-school access. For verified chat, migration `000004` enforces that
-`chat_sessions` rows in `VERIFIED` state carry a non-null, non-blank
-`access_token_hash` alongside `guardian_user_id`, `verified_at`, and
-`expires_at > verified_at`, and Go enforces `expires_at > now()` on every
-request. The AI service is restricted to permission-checked Go endpoints and
-never accesses PostgreSQL, raw biometric templates, or nurse clinical records.
-Restrict internal routes to the private service network, use TLS, rotate
-service tokens, and redact both headers from logs. Production must reject the
-example development secrets. `X-User-Context` verification and delegated
-session issuance are not mounted in the current scaffolding.
+Every `/api/v1/internal/*` call additionally requires `X-Delegated-Session: <raw_token>`, whose SHA-256 hash (`access_token_hash`) is verified inside a tenant-scoped PostgreSQL transaction against `chat_sessions` (`school_id`, `id = session_id`, `guardian_user_id = user_id`, `channel`, `state = 'VERIFIED'`, `expires_at > NOW()`) alongside an active `memberships` row matching the claimed `role` and `users.is_active = TRUE`. Unsigned headers are never trusted.
+
+### Mounted Internal AI Gateway & Chat Proxy endpoints (`backend/internal/internalapi`)
+
+All `/api/v1/internal/*` routes enforce internal authentication, PostgreSQL RLS tenant isolation, and **mandatory fail-closed audit logging** to `ai_action_logs`:
+
+- `GET /api/v1/internal/school-profile` — returns tenant-scoped school profile (`school_id`, `code`, `name`, `county`, optional `contact_phone`, `contact_email`, `office_hours`).
+- `GET /api/v1/internal/parents/{user_id}/children` — requires `{user_id} == authenticated user_id` (`403 FORBIDDEN` otherwise); returns only **active** (`students.status = 'active'`) linked students.
+- `GET /api/v1/internal/students/{id}/fee-balance` — requires active student (`404 STUDENT_NOT_FOUND` for inactive/cross-school), guardian link, and `student_guardians.is_fee_payer = TRUE` (`403 FORBIDDEN` otherwise).
+- `GET /api/v1/internal/students/{id}/attendance-summary` — requires active linked student; delegates through `AcademicsAdapter` to `academics.Service`.
+- `GET /api/v1/internal/students/{id}/marks-summary` (optional `?term_id=<uuid>`) — requires active linked student; resolves the canonical current term via `TermForDate`, reads authoritative `result_releases` + published `result_snapshots` (never raw draft marks), and returns `released` (`bool`) + `release_status` (`"released" | "unreleased" | "unknown"`). **Non-Negotiable Rule 9:** on `channel = "whatsapp"`, `released` and `release_status` reflect the true release state while `subjects` is always `[]` and `portal_url` directs the parent to `<PORTAL_BASE_URL>/parent/results`.
+- `POST /api/v1/internal/payments/stk-push` — parent role only (`403 FORBIDDEN` otherwise); forces `source = "chat"`, delegates to `billing.Service.InitiateSTKPush` (enforcing `parent_confirmed = true`, `is_fee_payer = TRUE`, registered phone with no override, and 24-hour `chat_payment_paused_until` freeze), and records `stk_push_attempted` -> `stk_push_accepted` / `stk_push_failed` in `ai_action_logs`. Returns `202 Accepted`.
+- `POST /api/v1/internal/ai/audit-log` — persists an explicit sanitized `ai_action_logs` entry (`201 Created`). Enforces `feature` (required, <= 50 chars), `intent` (<= 50 chars), `action_taken` (<= 100 chars), nil `metadata` defaulting to `{}`, recursive sanitization across all fields, and `session_id` ownership (`403 FORBIDDEN` if mismatched or owned by another user/school).
+- `POST /api/v1/chat/message` — **public in-app parent chat proxy**, wrapped in `authMiddleware.RequireAuth` + `authMiddleware.RequireTenant` (never accepts `INTERNAL_SERVICE_TOKEN`). Requires active parent membership (`role = 'parent'`, `status = 'active'`, `users.is_active = TRUE`). Validates existing `session_id` ownership, `channel = 'in_app'`, `state = 'VERIFIED'`, and `expires_at > NOW()` (`401 SESSION_EXPIRED` if expired, `404 SESSION_NOT_FOUND` if missing or owned by another user/school); creates a new `VERIFIED` `in_app` session when omitted. Forwards signed context over HTTPS (strict in production/staging) with `AI_SERVICE_TOKEN` and writes a mandatory `ai_action_logs` entry (`replied` / `failed`).
 
 ## Rule: the AI service never touches the database directly
 

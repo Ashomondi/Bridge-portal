@@ -295,3 +295,17 @@ deleted on exit (unchanged).
 - **Rationale:** Ensures genuine Daraja callbacks authenticate and resolve tenants safely without exposing secrets in query strings or trusting caller-controlled tenant identifiers, prevents amount/rounding discrepancies, and aligns unmatched-payment access with Release 1 bursar responsibilities.
 - **Consequences:** Static callback deployments must configure a trusted reverse proxy (`MPESA_TRUSTED_CALLBACK_PROXIES` + `MPESA_CALLBACK_TOKEN`) or `VerifyCallback`. Till support requires a future schema extension (`shortcode_type`, store/head-office shortcode) and alternative reconciliation UX.
 - **Alternatives considered:** Accepting query-string tokens (rejected — leaks secrets in logs/proxies), trusting `school_id` query parameters on webhooks (rejected — breaks tenant isolation), or rounding fractional KES with `math.Ceil` (rejected — causes callback amount mismatches).
+
+---
+
+**2026-12-01 — ADR: Internal AI Gateway Credential Separation, Mandatory Audit, Session Binding, and Published Marks Adaptation**
+
+- **Context:** PR #35 introduced the internal AI gateway and in-app chat proxy, but needed production server wiring, strict credential separation, real academics adaptation, fail-closed auditing, and complete audit sanitization.
+- **Decision:**
+  1. **Three independent credentials with zero fallback:** Require distinct >= 32-char `INTERNAL_SERVICE_TOKEN`, `AI_SERVICE_TOKEN`, and `CONTEXT_SIGNING_KEY` at config load and service startup; enforce HTTPS in production/staging and require explicit `AI_SERVICE_ALLOW_INSECURE_HTTP=true` for non-production HTTP.
+  2. **Canonical HMAC format:** Keep `base64url_raw(json_payload) + "." + hex(hmac_sha256(encoded_payload, CONTEXT_SIGNING_KEY))` verified in constant time before JSON decoding, requiring valid UUID `session_id` for both `whatsapp` and `in_app` delegated contexts.
+  3. **Mandatory fail-closed gateway auditing & schema-aligned sanitization:** Persist sanitized `ai_action_logs` rows inside the gateway for every internal read, STK push lifecycle (`stk_push_attempted` -> `stk_push_accepted`/`stk_push_failed`), and chat exchange (`replied`/`failed`). Enforce `feature`/`intent` <= 50 chars, `action_taken` <= 100 chars, default `nil` metadata to `{}`, reject unsupported Go types, and scrub sensitive keys/inline secrets across all audit fields.
+  4. **In-app session ownership:** Bind `POST /api/v1/chat/message` to `authMiddleware.RequireAuth` + `RequireTenant`, active `parent` membership, and unexpired `VERIFIED` `chat_sessions` owned by `(school_id, guardian_user_id, channel='in_app')`.
+  5. **Academics adaptation & WhatsApp marks accuracy:** Adapt `internalapi.AcademicsReader` to `academics.Service`/`academics.Store` using canonical `TermForDate` term resolution and authoritative `result_releases` + `result_snapshots` (never raw draft marks), exposing `release_status` (`released`, `unreleased`, `unknown`) while suppressing subject details on WhatsApp (Non-Negotiable Rule 9).
+- **Rationale:** Eliminates credential-reuse blast radius, guarantees the AI service cannot bypass audit logging or read unreleased marks, and ensures real runtime enforcement in `cmd/server/main.go`.
+- **Consequences:** All deployments must provide three distinct gateway secrets and `AI_SERVICE_BASE_URL`; local HTTP AI endpoints must opt in with `AI_SERVICE_ALLOW_INSECURE_HTTP=true`.

@@ -40,9 +40,14 @@ type Config struct {
 	TrustProxyHeaders bool
 	TrustedProxyCIDRs []string
 
-	InternalServiceToken string
-	RetentionDays        int
-	OTPHMACSecret        string
+	InternalServiceToken     string
+	AIServiceToken           string
+	ContextSigningKey        string
+	AIServiceBaseURL         string
+	PortalBaseURL            string
+	AllowInsecureAITransport bool
+	RetentionDays            int
+	OTPHMACSecret            string
 }
 
 // CORSConfig describes which browser origins may call the API.
@@ -141,6 +146,10 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	allowInsecureAITransport, err := envBool("AI_SERVICE_ALLOW_INSECURE_HTTP")
+	if err != nil {
+		return nil, err
+	}
 
 	cfg := &Config{
 		Environment: environment,
@@ -171,11 +180,16 @@ func Load() (*Config, error) {
 		CORS: CORSConfig{
 			AllowedOrigins: envList("CORS_ALLOWED_ORIGINS", []string{"http://localhost:3000"}),
 		},
-		TrustProxyHeaders:    trustProxyHeaders,
-		TrustedProxyCIDRs:    envList("TRUSTED_PROXY_CIDRS", nil),
-		InternalServiceToken: env("INTERNAL_SERVICE_TOKEN", ""),
-		RetentionDays:        retentionDays,
-		OTPHMACSecret:        env("OTP_HMAC_SECRET", ""),
+		TrustProxyHeaders:        trustProxyHeaders,
+		TrustedProxyCIDRs:        envList("TRUSTED_PROXY_CIDRS", nil),
+		InternalServiceToken:     strings.TrimSpace(env("INTERNAL_SERVICE_TOKEN", "")),
+		AIServiceToken:           strings.TrimSpace(env("AI_SERVICE_TOKEN", "")),
+		ContextSigningKey:        strings.TrimSpace(env("CONTEXT_SIGNING_KEY", "")),
+		AIServiceBaseURL:         strings.TrimRight(strings.TrimSpace(env("AI_SERVICE_BASE_URL", "")), "/"),
+		PortalBaseURL:            strings.TrimRight(strings.TrimSpace(env("PORTAL_BASE_URL", "https://portal.ikonex.ac.ke")), "/"),
+		AllowInsecureAITransport: allowInsecureAITransport,
+		RetentionDays:            retentionDays,
+		OTPHMACSecret:            env("OTP_HMAC_SECRET", ""),
 	}
 
 	if cfg.DB.Name == "" {
@@ -211,7 +225,72 @@ func Load() (*Config, error) {
 	if cfg.TrustProxyHeaders && len(cfg.TrustedProxyCIDRs) == 0 {
 		return nil, fmt.Errorf("config: TRUSTED_PROXY_CIDRS is required when TRUST_PROXY_HEADERS is enabled")
 	}
+	if err := validateGatewayConfig(cfg); err != nil {
+		return nil, err
+	}
 	return cfg, nil
+}
+
+func validateGatewayConfig(cfg *Config) error {
+	if cfg.InternalServiceToken == "" {
+		return fmt.Errorf("config: INTERNAL_SERVICE_TOKEN is required")
+	}
+	if len(cfg.InternalServiceToken) < 32 {
+		return fmt.Errorf("config: INTERNAL_SERVICE_TOKEN must be at least 32 characters")
+	}
+	if cfg.AIServiceToken == "" {
+		return fmt.Errorf("config: AI_SERVICE_TOKEN is required")
+	}
+	if len(cfg.AIServiceToken) < 32 {
+		return fmt.Errorf("config: AI_SERVICE_TOKEN must be at least 32 characters")
+	}
+	if cfg.ContextSigningKey == "" {
+		return fmt.Errorf("config: CONTEXT_SIGNING_KEY is required")
+	}
+	if len(cfg.ContextSigningKey) < 32 {
+		return fmt.Errorf("config: CONTEXT_SIGNING_KEY must be at least 32 characters")
+	}
+	if cfg.InternalServiceToken == cfg.AIServiceToken {
+		return fmt.Errorf("config: INTERNAL_SERVICE_TOKEN and AI_SERVICE_TOKEN must be independent credentials")
+	}
+	if cfg.InternalServiceToken == cfg.ContextSigningKey {
+		return fmt.Errorf("config: INTERNAL_SERVICE_TOKEN and CONTEXT_SIGNING_KEY must be independent credentials")
+	}
+	if cfg.AIServiceToken == cfg.ContextSigningKey {
+		return fmt.Errorf("config: AI_SERVICE_TOKEN and CONTEXT_SIGNING_KEY must be independent credentials")
+	}
+	isStrictEnv := cfg.Environment == "production" || cfg.Environment == "staging"
+	if err := validateServiceURL("AI_SERVICE_BASE_URL", cfg.AIServiceBaseURL, isStrictEnv, cfg.AllowInsecureAITransport); err != nil {
+		return err
+	}
+	if err := validateServiceURL("PORTAL_BASE_URL", cfg.PortalBaseURL, isStrictEnv, !isStrictEnv); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateServiceURL(name, raw string, strictHTTPS, allowInsecureHTTP bool) error {
+	if raw == "" {
+		return fmt.Errorf("config: %s is required", name)
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" || parsed.User != nil {
+		return fmt.Errorf("config: %s must be a valid URL without embedded credentials", name)
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "https":
+		return nil
+	case "http":
+		if strictHTTPS {
+			return fmt.Errorf("config: %s must use https in production and staging", name)
+		}
+		if !allowInsecureHTTP {
+			return fmt.Errorf("config: %s uses http; set AI_SERVICE_ALLOW_INSECURE_HTTP=true to explicitly allow insecure transport in non-production", name)
+		}
+		return nil
+	default:
+		return fmt.Errorf("config: %s must use https or http scheme", name)
+	}
 }
 
 func env(key, fallback string) string {
