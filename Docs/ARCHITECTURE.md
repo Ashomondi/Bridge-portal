@@ -531,6 +531,114 @@ scheduled `internal/jobs` triggers remain pending application composition.
   (`PostgresAuditLogger` writes `audit_log` inside the active transaction) and
   fail closed with `500 AUDIT_LOGGER_REQUIRED` if missing.
 
+## Background worker and Asynq job processing (`backend/internal/jobs`, `backend/cmd/worker`)
+
+The background worker runs as a separate Go binary (`cmd/worker`, Docker target
+`worker`) alongside the HTTP API server (`cmd/server`) so outbound provider calls
+(Africa's Talking SMS, Safaricom Daraja STK status queries) and scheduled cleanup
+jobs do not block HTTP request latency.
+
+### Queue topology and weights
+
+Asynq consumes three priority-weighted queues from Redis (`REDIS_URL`, or
+`REDIS_ADDR` / `REDIS_HOST` + `REDIS_PORT` + `REDIS_PASSWORD`):
+
+| Queue | Weight | Tasks |
+|---|---|---|
+| `critical` | `6` | `sms:transactional` (transactional OTPs & security alerts) |
+| `default` | `3` | `mpesa:stk_poll` (M-Pesa STK fallback reconciliation), `mpesa:stk_recovery` (scheduled recovery of stranded `poll_scheduled = FALSE` attempts) |
+| `low` | `1` | `onboarding:purge_unverified` (scheduled expired-submission cleanup) |
+
+### Task lifecycles and idempotency
+
+- **Transactional SMS (`sms:transactional`):** Enqueued via
+  `jobs.NewTransactionalSMSTask` / `NewTransactionalSMSTaskWithOptions` and
+  `jobs.Client.EnqueueTransactionalSMSWithOptions`. OTP purposes (`app_login`,
+  `whatsapp_session`, `phone_change`) enforce a non-overridable 5-minute
+  `ExpiresAt` + `asynq.Deadline` and `asynq.Retention(0)`; caller-supplied
+  options cannot override `Queue`, `Retention`, `Deadline`, `TaskID`, `Unique`,
+  or OTP scheduling delays. When `IdempotencyKey` is supplied, `jobs.Client`
+  atomically claims a dedicated Redis marker (`SET ikonex:jobs:sms:idemp:<sha256> <token> NX EX <ttl>`, default 24h, storing no OTP, phone number, or SMS body)
+  before enqueueing into Asynq. If Asynq fails before accepting the task, only
+  that claim token is atomically released via a Lua compare-and-delete script;
+  once accepted, the marker persists through completion (`Retention(0)`),
+  permanent rejection, and worker crashes until TTL expiry (providing idempotent
+  enqueue / best-effort duplicate suppression; true external exactly-once SMS
+  delivery requires provider-side idempotency).
+  `HandleTransactionalSMS` returns `asynq.RevokeTask` (marking the task done
+  with `Retention(0)` so it is deleted from Redis immediately and **never**
+  archived) on malformed payloads, missing or expired OTP timestamps, permanent
+  validation errors (`ErrInvalidPhone`, `ErrInvalidSMS`), non-retryable
+  `*notifications.SMSDeliveryError` (`Retryable: false`), and retry-exhausted
+  OTPs. Transient failures (`Retryable: true`) retry with backoff within the
+  OTP deadline, and missing dependencies fail with retryable
+  `ErrMissingDependency`.
+- **M-Pesa STK status polling (`mpesa:stk_poll`) & Daraja passkey decryption:**
+  Enqueued 45 seconds after STK initiation via `jobs.Client`
+  (`billing.Service.PollQueue`). `HandleSTKPoll` invokes
+  `billing.Service.PollSTKRequest` (wired in `cmd/worker` with
+  `TenantDBAdapter`, `billing.NewPostgresAuditLogger()`,
+  `&notifications.Service{DB: tenantDB}`, and `billing.HTTPDarajaClient` with
+  AES-256-GCM `billing.PasskeyCipher.Decrypt` backed by
+  `DARAJA_PASSKEY_ENCRYPTION_KEY`). `HTTPDarajaClient` fails closed with `503
+  MPESA_NOT_CONFIGURED` if no decryptor is configured or decryption fails — it
+  never falls back to using ciphertext as a Daraja password. When an attempt
+  remains non-terminal (`pending` or `uncertain`) within both
+  `DefaultSTKPollMaxAttempts` (6) and `DefaultSTKPollMaxLifetime` (15m), the
+  handler reschedules the next attempt with backoff (`30s, 60s, 90s, 120s, 120s`,
+  capped at `2m`) using a deterministic `asynq.TaskID`
+  (`stk_poll:<stkRequestID>:<attempt>`). Terminal states (`succeeded`, `failed`,
+  `timeout`) stop polling immediately; permanent 4xx and `MPESA_NOT_CONFIGURED`
+  errors return `asynq.SkipRetry`, while upstream 5xx/network errors retry.
+  `PollSTKRequest` locks the row `FOR UPDATE` and uses `ON CONFLICT
+  (transaction_ref) DO NOTHING` so concurrent callbacks and pollers settle
+  idempotently.
+- **Stranded STK poll recovery (`mpesa:stk_recovery`):** Scheduled via the
+  worker's UTC Asynq `Scheduler` (`STK_RECOVERY_CRON`, default `*/2 * * * *`).
+  `HandleSTKRecovery` enumerates school IDs from the top-level `schools` table
+  (`TenantDBAdapter.ListSchoolIDs`) and invokes
+  `billing.Service.RetryUnscheduledSTKPolls(ctx, schoolID)` per school —
+  keeping every query against `mpesa_stk_requests` and `audit_log` inside an
+  RLS-enforced per-school transaction. Eligible `pending` rows with
+  `poll_scheduled = FALSE` are re-enqueued into `jobs.Client` and marked
+  `poll_scheduled = TRUE` only after Redis accepts the task. Per-school errors
+  are aggregated and returned so failed recovery sweeps are never silently
+  discarded.
+- **Unverified submission purge (`onboarding:purge_unverified`):**
+  Scheduled via Asynq `Scheduler` pinned to `time.UTC` (`PURGE_CRON`, default
+  `0 2 * * *`, `PURGE_RETENTION_DAYS` default `7`). Because the onboarding purger
+  implementation (`onboarding` module) is not yet merged on this branch,
+  `ENABLE_PURGE_SCHEDULER` defaults to `false`, `cmd/worker` logs an explicit
+  disabled warning at startup, `HandlePurgeUnverified` fails explicitly with
+  `ErrMissingDependency` when no purger is configured, and worker startup fails
+  fast if `ENABLE_PURGE_SCHEDULER=true` without a purger.
+
+### Tenant isolation and lifecycle
+
+- **`TenantDBAdapter`:** Opens a PostgreSQL transaction per job and executes
+  `SELECT set_config('app.school_id', $1, true)` after validating `school_id` as
+  a canonical UUID. Works with non-superuser `NOBYPASSRLS` application roles so
+  concurrent worker goroutines remain strictly isolated across pooled connections.
+- **Startup & graceful shutdown:** `cmd/worker` strictly validates `ENVIRONMENT`,
+  PostgreSQL (`DATABASE_URL` or `DB_HOST`/`DB_USER`/`DB_NAME`/`DB_PASSWORD`/`DB_PORT`/`DB_SSLMODE`,
+  requiring TLS `sslmode` in `staging`/`production`), Redis (`REDIS_URL`,
+  `REDIS_ADDR`, or `REDIS_HOST`/`REDIS_PORT`/`REDIS_PASSWORD`), Africa's Talking
+  SMS settings (`AFRICASTALKING_USERNAME` is required; only literal `"sandbox"`
+  selects the sandbox dispatcher and is rejected in `production`; all other
+  usernames require `AFRICASTALKING_API_KEY`), and Daraja settings
+  (`DARAJA_ENVIRONMENT`, `DARAJA_CONSUMER_KEY`, `DARAJA_CONSUMER_SECRET`, and a
+  32-byte base64 `DARAJA_PASSKEY_ENCRYPTION_KEY`). It pings both Redis and
+  PostgreSQL before starting the Asynq server and UTC scheduler, exits non-zero
+  on any fatal startup/runtime error, and handles `SIGINT`/`SIGTERM` by stopping
+  the scheduler first and draining in-flight tasks via Asynq's
+  `Server.Shutdown()` within `WORKER_SHUTDOWN_TIMEOUT` (default `15s`) before
+  closing queue and database clients.
+- **Producer integration status:** This PR delivers the standalone worker
+  infrastructure (`internal/jobs`, `cmd/worker`) and wires `billing.Service.PollQueue`
+  and `STKRecovery` inside `cmd/worker`. API-server producer wiring (`cmd/server`
+  injecting `jobs.Client` into `auth`, `onboarding`, `whatsapp`, and `billing`
+  HTTP handlers) remains follow-up application composition work.
+
 ## Internal AI Gateway & Chat Proxy (`backend/internal/internalapi`)
 
 - **Server wiring (`backend/cmd/server/main.go`):** `buildRouter` opens a tenant-scoped `pgxpool` adapter (`SET LOCAL app.school_id`) alongside the SQL pool, constructs `notifications.Service`, `academics.Service` + `internalapi.AcademicsAdapter`, `billing.Service`, and `internalapi.Service`, validates all mandatory dependencies and credentials via `internalService.Validate()` (failing startup on misconfiguration), and registers all 8 routes via `internalapi.RegisterRoutesWithMiddleware`.

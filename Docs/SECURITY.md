@@ -332,6 +332,60 @@ WhatsApp; the chat sends a link to the app instead.
   admission number as `AccountReference`) are transmitted to Safaricom. Student
   names, academic records, and clinical data are never sent to Daraja.
 
+## Background worker, Redis queue security, and Daraja passkey encryption
+
+- **Redis access control, authentication, TLS, and network isolation:** Redis
+  (`REDIS_URL` / `REDIS_ADDR` / `REDIS_HOST`) temporarily holds in-flight Asynq
+  job payloads, including transient transactional SMS bodies (OTPs and recipient
+  phone numbers). In staging and production, Redis must run on a private
+  internal network (never exposed publicly), require authentication (`REDIS_PASSWORD`
+  or `redis://:...`), enforce TLS (`rediss://:...`) whenever traversed over any
+  untrusted network, and use a dedicated Redis instance/DB isolated from shared
+  caches. Redis payloads are **not** application-encrypted at rest; disable or
+  strictly encrypt Redis RDB/AOF snapshots and backups at the infrastructure
+  layer and restrict administrative access (`redis-cli`, `asynqmon`) to
+  authenticated operators with payload access controls.
+- **Sensitive payload minimization & zero-archive OTP retention policy:**
+  - **Completed SMS tasks:** Non-overridable `asynq.Retention(0)` deletes
+    completed SMS task payloads from Redis immediately.
+  - **Expired / missing-expiry OTPs & malformed SMS payloads:**
+    `HandleTransactionalSMS` validates OTP expiry against the authoritative
+    `ExpiresAt` timestamp (capped at 5 minutes, non-overridable by caller
+    options) and returns `asynq.RevokeTask` (never `asynq.SkipRetry`), causing
+    Asynq to mark the task done and immediately delete it via `Retention(0)`
+    rather than retaining it in the 90-day failed-task archive.
+  - **Permanent SMS failures & retry-exhausted OTPs:** Non-retryable provider
+    rejections, validation failures, and final-attempt OTP failures return
+    `asynq.RevokeTask` after emitting a sanitized operational error log (purpose
+    and provider error code only — never OTPs, message text, or phone numbers).
+  - **Non-sensitive operational tasks (`mpesa:stk_poll`, `mpesa:stk_recovery`,
+    `onboarding:purge_unverified`):** Payloads carry only UUIDs and retention
+    parameters (no PII or secrets) and may use `asynq.SkipRetry` for operator
+    diagnostics.
+- **Non-sensitive SMS idempotency markers:** Deduplication markers live under
+  `ikonex:jobs:sms:idemp:<sha256(normalized_key)>` with an explicit TTL (default
+  24 hours) and store only an opaque random claim token — never OTPs, phone
+  numbers, SMS bodies, or raw caller keys.
+- **Per-school Daraja passkey encryption & fail-closed decryption:** School
+  Daraja passkeys in `school_mpesa_configs.passkey_encrypted` are sealed with
+  AES-256-GCM (`billing.PasskeyCipher`, `v1:<base64(nonce||ciphertext||tag)>`)
+  using `DARAJA_PASSKEY_ENCRYPTION_KEY` (base64-encoded 32-byte key). Passkeys
+  are decrypted in memory only when signing a Daraja request, are never persisted
+  in Redis payloads, and never appear in logs or errors. `HTTPDarajaClient`
+  fails closed (`503 MPESA_NOT_CONFIGURED`) if no decryptor is configured or
+  decryption fails, and `cmd/worker` refuses to start with a missing or invalid
+  encryption key.
+- **Strict log redaction:** `internal/jobs` and `cmd/worker` never log SMS
+  message bodies, OTP codes, full recipient phone numbers, `DATABASE_URL`
+  credentials, `REDIS_URL`/`REDIS_PASSWORD` secrets, Africa's Talking API keys,
+  Daraja consumer secrets, or passkey encryption keys/plaintexts.
+- **Tenant RLS & least privilege:** `cmd/worker` runs as a non-root container
+  user (`appuser`), exposes no HTTP ports, and executes every tenant database
+  query through `TenantDBAdapter.WithSchoolTx` (`SET LOCAL app.school_id`) using
+  a non-superuser, non-`BYPASSRLS` PostgreSQL role. Cross-school scheduled STK
+  recovery enumerates only the non-RLS `schools` registry (`ListSchoolIDs`) and
+  runs each school's recovery inside its own RLS-enforced transaction.
+
 ### Internal AI Gateway & Chat Proxy (`backend/internal/internalapi`)
 
 - **Independent credentials & rotation:** `INTERNAL_SERVICE_TOKEN` (inbound AI -> Go), `AI_SERVICE_TOKEN` (outbound Go -> AI), and `CONTEXT_SIGNING_KEY` (HMAC-SHA256 `X-User-Context` signing/verification) are independently configured, required at startup (>= 32 chars), and rejected if any two match. Rotate each credential independently without cross-impact; never log or dump credential values.

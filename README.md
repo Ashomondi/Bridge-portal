@@ -204,4 +204,37 @@ auth middleware, permission enforcement, billing handlers and durable audit
 logging still require application integration. `AuditLogger` alone does not
 address AC-29. In-app chat is Release 1 scope; WhatsApp routing schema prepares
 for Release 3 delivery, as specified in the release ADR.
->>>>>>> origin/dev
+
+## Background Worker (`backend/cmd/worker`)
+
+The Go background worker runs as a separate process from the HTTP API server so
+outbound Africa's Talking SMS delivery, Safaricom Daraja M-Pesa STK fallback
+polling/recovery, and scheduled cleanup jobs execute asynchronously via Redis +
+Asynq without blocking user requests.
+
+- **Local startup:** `make worker-run` (alias `make worker`, or `cd backend && go run ./cmd/worker`)
+- **Build binary:** `make worker-build`
+- **Docker Compose:** `docker compose up -d --build worker` (uses `backend/Dockerfile`
+  `worker` target; waits for `postgres` and `redis` healthchecks)
+- **Verify connectivity & tests:**
+  - Start local services: `docker compose up -d --wait postgres redis`
+  - Run worker/jobs suite with real Postgres + Redis:
+    `cd backend && CI=true DEV05_TEST_DATABASE_URL='postgres://ikonex_admin:ikonex_secure_pass@localhost:5432/postgres?sslmode=disable' DEV05_TEST_REDIS_ADDR='localhost:6379' go test -count=1 -v ./internal/jobs/... ./cmd/worker/...`
+- **Required environment variables:**
+  - Database: `DATABASE_URL` **or** `DB_HOST` + `DB_USER` + `DB_NAME` (with optional `DB_PORT`, `DB_PASSWORD`, `DB_SSLMODE`; TLS required in `staging`/`production`)
+  - Redis: `REDIS_URL` **or** `REDIS_ADDR` **or** `REDIS_HOST` (with optional `REDIS_PORT`, `REDIS_PASSWORD`)
+  - SMS: `AFRICASTALKING_USERNAME` (use literal `"sandbox"` in non-production dev; all other usernames require `AFRICASTALKING_API_KEY`)
+  - Daraja: `DARAJA_CONSUMER_KEY`, `DARAJA_CONSUMER_SECRET`, `DARAJA_PASSKEY_ENCRYPTION_KEY` (base64-encoded 32-byte AES-256-GCM key), and `DARAJA_ENVIRONMENT` (`sandbox` or `production`)
+- **Optional environment variables:** `ENVIRONMENT` (default `development`),
+  `DARAJA_BASE_URL`, `DARAJA_CALLBACK_URL`, `AFRICASTALKING_SENDER_ID`,
+  `WORKER_CONCURRENCY` (default `10`), `WORKER_SHUTDOWN_TIMEOUT` (default `15s`),
+  `STK_RECOVERY_CRON` (default `*/2 * * * *` UTC), `PURGE_RETENTION_DAYS` (default `7`),
+  `PURGE_CRON` (default `0 2 * * *` UTC), `ENABLE_PURGE_SCHEDULER` (default
+  `false` until the onboarding purger is wired).
+- **Queue inspection & safe shutdown:** Inspect queue depths/tasks using `asynq`
+  CLI (`asynq stats --uri "$REDIS_URL"`) over a private authenticated admin
+  session (never expose unauthenticated inspection UIs). Stop the worker cleanly
+  with `SIGINT` (`Ctrl+C`) or `SIGTERM` (`docker compose stop worker`) so the
+  scheduler stops first and active jobs drain within `WORKER_SHUTDOWN_TIMEOUT`.
+  See [Docs/ARCHITECTURE.md](Docs/ARCHITECTURE.md) and
+  [Docs/SECURITY.md](Docs/SECURITY.md) for queue topology, retention, and security rules.

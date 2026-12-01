@@ -216,14 +216,14 @@ func (c *HTTPDarajaClient) resolvePasskey(raw string) (string, error) {
 	if trimmed == "" {
 		return "", contracts.Fail(http.StatusServiceUnavailable, "MPESA_NOT_CONFIGURED", "M-Pesa passkey is not configured for this school.")
 	}
-	if c != nil && c.DecryptPasskey != nil {
-		dec, err := c.DecryptPasskey(trimmed)
-		if err != nil || strings.TrimSpace(dec) == "" {
-			return "", contracts.Fail(http.StatusServiceUnavailable, "MPESA_NOT_CONFIGURED", "M-Pesa passkey could not be decrypted.")
-		}
-		return strings.TrimSpace(dec), nil
+	if c == nil || c.DecryptPasskey == nil {
+		return "", contracts.Fail(http.StatusServiceUnavailable, "MPESA_NOT_CONFIGURED", "M-Pesa passkey decryptor is not configured.")
 	}
-	return trimmed, nil
+	dec, err := c.DecryptPasskey(trimmed)
+	if err != nil || strings.TrimSpace(dec) == "" {
+		return "", contracts.Fail(http.StatusServiceUnavailable, "MPESA_NOT_CONFIGURED", "M-Pesa passkey could not be decrypted.")
+	}
+	return strings.TrimSpace(dec), nil
 }
 
 func (c *HTTPDarajaClient) InitiateSTKPush(ctx context.Context, in DarajaSTKPushRequest) (DarajaSTKPushResponse, error) {
